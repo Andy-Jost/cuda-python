@@ -42,7 +42,7 @@ class TestIpcDuplicateImport:
         mr = ipc_memory_resource
 
         log("allocating buffer")
-        stream = ipc_device.default_stream
+        stream = ipc_device.create_stream()
         buffer = mr.allocate(NBYTES, stream=stream)
         stream.sync()
 

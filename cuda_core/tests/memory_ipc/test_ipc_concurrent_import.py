@@ -42,7 +42,7 @@ class TestIpcConcurrentImport:
         ipc_device.set_current()
         mr = ipc_memory_resource
 
-        stream = ipc_device.default_stream
+        stream = ipc_device.create_stream()
         buffer = mr.allocate(NBYTES, stream=stream)
         stream.sync()
 
