@@ -45,7 +45,6 @@ class TestObjectSerializationDirect:
     def test_main(self, ipc_device, ipc_memory_resource):
         device = ipc_device
         mr = ipc_memory_resource
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = device.create_stream()
 
         with contextlib.ExitStack() as stack, ipc_send_scope() as send_ipc:
@@ -86,7 +85,6 @@ class TestObjectSerializationWithMR:
         """Test sending IPC memory objects to a child through a pipe."""
         device = ipc_device
         mr = ipc_memory_resource
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = device.create_stream()
 
         # Stop children before closing their shared buffers, including on failure.
@@ -138,7 +136,6 @@ class TestObjectPassing:
         device = ipc_device
         mr = ipc_memory_resource
         alloc_handle = mr.allocation_handle if is_pool_resource(mr) else None
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = device.create_stream()
         # Stop children before closing their shared buffers, including on failure.
         with contextlib.ExitStack() as stack, contextlib.ExitStack() as children:

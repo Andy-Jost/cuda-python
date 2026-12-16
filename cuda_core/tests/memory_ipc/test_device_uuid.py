@@ -118,7 +118,6 @@ def test_device_memory_resource_buffer(ipc_mempool_device_x2):
     """A pool-backed buffer comes back on the device that owns it, not on the device with the same ordinal."""
     dev0, dev1 = ipc_mempool_device_x2
     mr = DeviceMemoryResource(dev0, options=DeviceMemoryResourceOptions(max_size=POOL_SIZE, ipc_enabled=True))
-    # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
     stream = dev0.create_stream()
     buf = None
     try:

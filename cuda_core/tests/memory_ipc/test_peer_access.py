@@ -68,7 +68,6 @@ class TestBufferPeerAccessAfterImport:
             assert mr.peer_accessible_by == {dev0}
         else:
             assert mr.peer_accessible_by == set()
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = dev1.create_stream()
         buffer = mr.allocate(NBYTES, stream=stream)
         pgen = PatternGen(dev1, NBYTES, stream=stream)

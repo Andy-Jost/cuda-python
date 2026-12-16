@@ -153,6 +153,7 @@ def test_cleanup_reports_restore_failure_as_warning(mempool_device):
     mr = DeviceMemoryResource(dev, DeviceMemoryResourceOptions(max_size=POOL_SIZE))
     # A default-stream deallocation records the allocating context, so freeing
     # with no context current switches to it and must switch back.
+    # default-stream-ok: needs a stream that carries no context of its own
     buf = mr.allocate(256, stream=default_stream())
     ptr = int(buf.handle)
     with no_context_with_restore_fault():
@@ -172,6 +173,7 @@ def test_independent_cleanup_failures_are_reported_separately(mempool_device):
     reports, which the handle in the message guarantees."""
     dev = mempool_device
     mr = DeviceMemoryResource(dev, DeviceMemoryResourceOptions(max_size=POOL_SIZE))
+    # default-stream-ok: needs a stream that carries no context of its own
     buffers = [mr.allocate(256, stream=default_stream()) for _ in range(2)]
     handles = [int(buf.handle) for buf in buffers]
     with no_context_with_restore_fault(), warnings.catch_warnings(record=True) as records:
@@ -201,6 +203,7 @@ def test_escalated_cudawarning_from_cleanup_is_not_a_crash(mempool_device):
 
     dev = mempool_device
     mr = DeviceMemoryResource(dev, DeviceMemoryResourceOptions(max_size=POOL_SIZE))
+    # default-stream-ok: needs a stream that carries no context of its own
     buf = mr.allocate(256, stream=default_stream())
     unraisable = []
     previous_hook = sys.unraisablehook

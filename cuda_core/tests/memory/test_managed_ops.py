@@ -84,7 +84,6 @@ def managed_buffer(request, location_ops_device, location_ops_mr):
     # work uniformly. Do NOT use for cuMemAdvise (see external_managed_buffer).
     size = _MANAGED_TEST_ALLOCATION_SIZE
     if request.param == "pool":
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         pool_stream = location_ops_device.create_stream()
         buf = location_ops_mr.allocate(size, stream=pool_stream)
         pool_stream.sync()
@@ -281,7 +280,6 @@ def test_batch_rejects_single_buffer(location_ops_device, location_ops_mr, fn_na
     from cuda.core import utils
 
     fn = getattr(utils, fn_name)
-    # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
     pool_stream = location_ops_device.create_stream()
     buf = location_ops_mr.allocate(_MANAGED_TEST_ALLOCATION_SIZE, stream=pool_stream)
     stream = location_ops_device.create_stream()
@@ -297,7 +295,6 @@ def test_batch_length_mismatch(location_ops_device, location_ops_mr, fn_name):
     from cuda.core import utils
 
     fn = getattr(utils, fn_name)
-    # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
     pool_stream = location_ops_device.create_stream()
     bufs = [location_ops_mr.allocate(_MANAGED_TEST_ALLOCATION_SIZE, stream=pool_stream) for _ in range(2)]
     stream = location_ops_device.create_stream()
@@ -320,7 +317,6 @@ class TestManagedBuffer:
         # Pool-only: asserts that ManagedMemoryResource.allocate returns
         # a ManagedBuffer subclass. Doesn't apply to from_handle (see
         # test_from_handle below).
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = location_ops_device.create_stream()
         buf = location_ops_mr.allocate(_MANAGED_TEST_ALLOCATION_SIZE, stream=stream)
         try:

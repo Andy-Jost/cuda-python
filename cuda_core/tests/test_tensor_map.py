@@ -527,7 +527,6 @@ class TestTensorMapReplaceAddress:
         skip_if_managed_mempool_unsupported(dev1)
 
         dev1.set_current()
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = dev1.create_stream()
         options = ManagedMemoryResourceOptions(preferred_location=dev1.device_id)
         with (
@@ -627,7 +626,6 @@ class TestTensorMapMultiDeviceValidation:
         skip_if_managed_mempool_unsupported(dev1)
 
         dev1.set_current()
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = dev1.create_stream()
         options = ManagedMemoryResourceOptions(preferred_location=dev1.device_id)
         with closing(create_managed_memory_resource_or_skip(options)) as mr:

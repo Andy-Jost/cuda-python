@@ -22,6 +22,28 @@ until it is destroyed. When a test needs its own pool, cap it:
 
 Details and examples: `../docs/agents/testing-memory-pools.md`.
 
+## Give an owned pool its own stream
+
+Free-threaded CI runs test bodies in several threads, and a driver-only
+reproducer crashes or hangs in most runs when three or more threads each
+create, use and destroy a pool on the shared legacy default stream (#3350; the
+root cause is not confirmed). In a test or fixture that works with an owned
+pool in the pytest process, do that pool's work on a stream from
+`device.create_stream()`, not on `Device.default_stream`, and sync that stream
+before another stream uses a buffer of the pool. A `thread_unsafe` test follows
+the rule too. `ci/tools/check_mempool_hygiene.py` checks this only for a pool
+that the same function constructs, not for one from a fixture or a factory.
+
+- Not covered: the device's default pool (`Device.allocate`,
+  `Device.memory_resource`), a resource constructed with no options, virtual
+  memory resources, and code that runs in a child process
+  (`helpers/*_children.py`).
+- Annotate a deliberate exemption, such as a test of default-stream behavior,
+  with `# default-stream-ok: <reason>` on the line that names the default
+  stream or on a comment line directly above it.
+
+Details: `../docs/agents/testing-memory-pools.md`.
+
 ## Release resources at test boundaries
 
 Release what a test constructs inside that test, preferably with context

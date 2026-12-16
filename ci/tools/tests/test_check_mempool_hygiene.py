@@ -217,3 +217,102 @@ def test_reassignment_reports_only_the_uncapped_construction(tmp_path):
     (violation,) = violations_in(path)
 
     assert ":3:" in violation
+
+
+OWNED_POOL = "DeviceMemoryResource(dev, DeviceMemoryResourceOptions(max_size=POOL_SIZE))"
+
+# The cap rule reports none of these pools, so only the default-stream rule can report.
+DEFAULT_STREAM_WITH_OWNED_POOL = [
+    pytest.param(
+        f"def test():\n    mr = {OWNED_POOL}\n    mr.allocate(1, stream=dev.default_stream)\n",
+        id="attribute",
+    ),
+    pytest.param(
+        "def test():\n"
+        "    mr = PinnedMemoryResource(PinnedMemoryResourceOptions(max_size=POOL_SIZE))\n"
+        "    mr.allocate(1, stream=default_stream())\n",
+        id="function",
+    ),
+    pytest.param(
+        "def test():\n"
+        "    mr = ManagedMemoryResource(ManagedMemoryResourceOptions(preferred_location=0))\n"
+        "    mr.allocate(1, stream=LEGACY_DEFAULT_STREAM)\n",
+        id="legacy-constant",
+    ),
+    pytest.param(
+        f"def test():\n    mr = {OWNED_POOL}\n    mr.allocate(1, stream=_stream.LEGACY_DEFAULT_STREAM)\n",
+        id="legacy-constant-attribute",
+    ),
+    pytest.param(
+        "def test():\n    mr = DeviceMemoryResource(dev, options=opts)\n    dev.default_stream.sync()\n",
+        id="options-keyword",
+    ),
+    # Starred arguments may carry options, and a missed pool would be silent.
+    pytest.param(
+        "def test():\n    mr = DeviceMemoryResource(*pool_args)\n    dev.default_stream.sync()\n",
+        id="star-args",
+    ),
+    pytest.param(
+        "def test():\n    mr = PinnedMemoryResource(**pool_kwargs)\n    dev.default_stream.sync()\n",
+        id="star-kwargs",
+    ),
+    # Threaded tests do the pool's work in a closure of the function that creates the pool.
+    pytest.param(
+        f"def test():\n    mr = {OWNED_POOL}\n\n    def worker():\n        mr.allocate(1, stream=dev.default_stream)\n",
+        id="closure",
+    ),
+    pytest.param(
+        f"class TestPool:\n    def test(self):\n        mr = {OWNED_POOL}\n        dev.default_stream.sync()\n",
+        id="method",
+    ),
+]
+
+
+@pytest.mark.agent_authored(model="claude-fable-5-2")
+@pytest.mark.parametrize("source", DEFAULT_STREAM_WITH_OWNED_POOL)
+def test_default_stream_with_an_owned_pool_is_reported(tmp_path, source):
+    assert violations_in(write(tmp_path, source))
+
+
+# With no options a resource wraps a pool that the test does not own. No test
+# in the live suite pairs one with a default stream, so a false alarm here
+# would first show in an unrelated change.
+DEFAULT_STREAM_WITHOUT_OWNED_POOL = [
+    pytest.param("DeviceMemoryResource(dev)", id="default-pool-wrapper"),
+    pytest.param("DeviceMemoryResource(dev, None)", id="options-none"),
+    pytest.param("PinnedMemoryResource()", id="pinned-no-options"),
+]
+
+
+@pytest.mark.agent_authored(model="claude-fable-5-2")
+@pytest.mark.parametrize("resource", DEFAULT_STREAM_WITHOUT_OWNED_POOL)
+def test_default_stream_without_an_owned_pool_is_not_reported(tmp_path, resource):
+    source = f"def test():\n    mr = {resource}\n    mr.allocate(1, stream=dev.default_stream)\n"
+
+    assert violations_in(write(tmp_path, source)) == []
+
+
+@pytest.mark.agent_authored(model="claude-fable-5-2")
+def test_default_stream_child_skip_needs_the_helpers_directory(tmp_path):
+    # Only helpers/*_children.py runs in a child process; the name alone must not hide a test module.
+    path = tmp_path / "test_children.py"
+    path.write_text(f"def test():\n    mr = {OWNED_POOL}\n    dev.default_stream.sync()\n", encoding="utf-8")
+
+    assert violations_in(path)
+
+
+@pytest.mark.agent_authored(model="claude-fable-5-2")
+def test_default_stream_marker_exempts_only_its_line(tmp_path):
+    # A marker that exempted more than its line would hide the rest of the function.
+    source = (
+        "def test():\n"  # line 1
+        f"    mr = {OWNED_POOL}\n"  # line 2
+        "    # default-stream-ok: needs a stream with no context\n"  # line 3
+        "    buf = mr.allocate(1, stream=default_stream())\n"  # line 4, exempt by the comment above
+        "    buf.close(stream=default_stream())  # default-stream-ok: same stream\n"  # line 5, exempt inline
+        "    dev.default_stream.sync()\n"  # line 6, not exempt
+    )
+
+    (violation,) = violations_in(write(tmp_path, source))
+
+    assert ":6:" in violation

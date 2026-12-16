@@ -65,7 +65,6 @@ def test_ipc_types_cannot_be_constructed_directly():
 
 def test_import_truncated_buffer_descriptor(ipc_device, ipc_memory_resource):
     """Truncated IPC buffer descriptor payload is rejected before driver import."""
-    # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
     stream = ipc_device.create_stream()
     desc = IPCBufferDescriptor._init(b"\x00" * 8, NBYTES)
     if is_pool_resource(ipc_memory_resource):
@@ -260,7 +259,6 @@ class TestImportOversizedBufferDescriptorSize(ChildErrorHarness):
     """Reject peer-supplied sizes larger than the mapped allocation extent."""
 
     def PARENT_ACTION(self, queue):
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = self.device.create_stream()
         self.buffer = self.mr.allocate(NBYTES, stream=stream)
         desc = self.buffer.ipc_descriptor
@@ -313,7 +311,6 @@ class TestImportWrongMR(ChildErrorHarness):
             self._extra_mrs.append(mr2)
         else:
             mr2 = VirtualMemoryResource(self.device, config=self.mr.config)
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = self.device.create_stream()
         self.buffer = mr2.allocate(NBYTES, stream=stream)
         stream.sync()
@@ -337,7 +334,6 @@ class TestImportBuffer(ChildErrorHarness):
     def PARENT_ACTION(self, queue):
         # Note: if the buffer is not attached to something to prolong its life,
         # CUDA_ERROR_INVALID_CONTEXT is raised from Buffer.__del__
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = self.device.create_stream()
         self.buffer = self.mr.allocate(NBYTES, stream=stream)
         stream.sync()
@@ -365,7 +361,6 @@ class TestDanglingBuffer(ChildErrorHarness):
         options = DeviceMemoryResourceOptions(max_size=POOL_SIZE, ipc_enabled=True)
         mr2 = DeviceMemoryResource(self.device, options=options)
         self._extra_mrs.append(mr2)
-        # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
         stream = self.device.create_stream()
         self.buffer = mr2.allocate(NBYTES, stream=stream)
         buffer_s = pickle.dumps(self.buffer)
@@ -389,7 +384,6 @@ def test_from_allocation_handle_raw_fd_imports_mapped_pool(ipc_device):
     from helpers.buffers import PatternGen
 
     device = ipc_device
-    # Own stream: the shared legacy default stream can hang libcuda when tests run in threads.
     stream = device.create_stream()
     exporter = DeviceMemoryResource(device, DeviceMemoryResourceOptions(max_size=POOL_SIZE, ipc_enabled=True))
     try:

@@ -113,7 +113,7 @@ repos:
         pass_filenames: false
 
       - id: check-mempool-hygiene
-        name: Check tests do not create uncapped memory pools
+        name: Check how tests create and use memory pools
         entry: python ./ci/tools/check_mempool_hygiene.py
         language: python
         files: '^(cuda_core|cuda_bindings_1[23])/tests/.*\.py$'
