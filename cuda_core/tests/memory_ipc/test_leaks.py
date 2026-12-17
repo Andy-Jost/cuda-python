@@ -95,8 +95,7 @@ LAUNCHERS = [exec_success, exec_launch_failure, exec_reduce_failure]
 
 
 def _check_pass_object(device, mr, launcher, getobject):
-    # default-stream-ok: not converted; a created stream is not yet tried inside the fd count below
-    stream = device.default_stream
+    stream = device.create_stream()
     with CheckFDLeaks():
         obj = getobject(mr, stream)
         stream.sync()
