@@ -364,7 +364,6 @@ cdef cydriver.CUresult graph_commit_attachment(
     PreparedAttachment& prepared, cydriver.CUgraphNode node) except+
 cdef cydriver.CUresult graph_clone_attachments(
     const GraphHandle& h_clone, const GraphHandle& h_source) except+
-cdef OpaqueHandle graph_owner_snapshot(const GraphHandle& h_graph) except+
 cdef cydriver.CUresult graph_prepare_child_graph_update(
     const GraphHandle& h_parent, const GraphHandle& h_old_child,
     cydriver.CUgraphNode owner_node, const GraphHandle& h_source,
@@ -389,6 +388,10 @@ cdef cydriver.CUresult graph_prepare_exec_attachment(
     const GraphExecHandle& h_exec,
     OpaqueHandle owner0,
     OpaqueHandle owner1,
+    PreparedExecAttachment* out_prepared) except+
+cdef cydriver.CUresult graph_prepare_exec_child_graph(
+    const GraphExecHandle& h_exec,
+    const GraphHandle& h_child,
     PreparedExecAttachment* out_prepared) except+
 cdef void graph_commit_exec_attachment(
     PreparedExecAttachment& prepared) noexcept

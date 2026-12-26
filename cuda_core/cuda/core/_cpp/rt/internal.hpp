@@ -72,10 +72,20 @@ bool make_deallocation_stream(const StreamHandle &h, DeallocationStream &out);
 // legacy stream while a blocking stream in its context is capturing.
 bool sync_would_disturb_capture(CUstream stream) noexcept;
 
-// Implemented in graph.cpp. Append one reference to every attachment in the
-// hierarchy of h_graph: the owners an executable graph instantiated from it
-// must keep alive.
-void graph_collect_owners(const GraphHandle &h_graph, std::vector<OpaqueHandle> &owners);
+// One reference that a graph of a definition hierarchy holds on the CUDA user
+// object of a node attachment.
+struct GraphUserObjectRef {
+    CUgraph graph;
+    CUuserObject object;
+};
+
+// Implemented in graph.cpp. Collect, for the hierarchy of h_graph, the user
+// object references its graphs hold for their attachments and one reference to
+// each resource owner. An executable graph made from the hierarchy keeps the
+// owners and must not receive the user objects (see graph_exec.cpp).
+void graph_collect_attachments(
+    const GraphHandle &h_graph, std::vector<GraphUserObjectRef> &user_objects, std::vector<OpaqueHandle> &owners
+);
 
 // Implemented in virtual_memory.cpp. Synchronize the stream a VMM buffer
 // recorded before its mappings are released. Skips the sync, with a report
@@ -163,6 +173,8 @@ const WarnOnFailure<p_cuGraphDestroy> pw_cuGraphDestroy{"cuGraphDestroy"};
 const WarnOnFailure<p_cuGraphExecDestroy> pw_cuGraphExecDestroy{"cuGraphExecDestroy"};
 const WarnOnFailure<p_cuGraphicsUnregisterResource> pw_cuGraphicsUnregisterResource{"cuGraphicsUnregisterResource"};
 const WarnOnFailure<p_cuLinkDestroy> pw_cuLinkDestroy{"cuLinkDestroy"};
+const WarnOnFailure<p_cuUserObjectRelease> pw_cuUserObjectRelease{"cuUserObjectRelease"};
+const WarnOnFailure<p_cuGraphReleaseUserObject> pw_cuGraphReleaseUserObject{"cuGraphReleaseUserObject"};
 const WarnOnFailure<p_nvrtcDestroyProgram, FnTable::nvrtc> pw_nvrtcDestroyProgram{"nvrtcDestroyProgram"};
 const WarnOnFailure<p_nvvmDestroyProgram, FnTable::nvvm> pw_nvvmDestroyProgram{"nvvmDestroyProgram"};
 const WarnOnFailure<p_nvJitLinkDestroy, FnTable::nvjitlink> pw_nvJitLinkDestroy{"nvJitLinkDestroy"};

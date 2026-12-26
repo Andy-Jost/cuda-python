@@ -24,12 +24,13 @@ using namespace detail;
 // ============================================================================
 // Graph Exec Handles
 //
-// An executable graph owns the resources its nodes refer to (see
-// GRAPH_ATTACHMENTS.md). CUDA is not asked to retain them: a CUDA user object
-// on an executable graph makes every launch raise a device interrupt. The exec
-// handle records the streams it is launched on instead, and releases a set of
-// owners only after those streams have passed the point where the set was
-// retired.
+// An executable graph shares the resource owners of the definition it was made
+// from (see GRAPH_ATTACHMENTS.md). CUDA is not asked to retain them for it: a
+// CUDA user object on an executable graph makes every launch raise a device
+// interrupt. The user objects of the definition are therefore taken off its
+// graphs while CUDA copies the definition into the exec. The exec handle
+// records the streams it is launched on, and releases a set of owners only
+// after those streams have passed the point where the set was retired.
 // ============================================================================
 
 namespace {
@@ -38,8 +39,8 @@ namespace {
 // streams that are idle.
 constexpr std::size_t kLaunchStreamPruneThreshold = 8;
 
-// The owners one executable graph holds: the attachments of the definition it
-// was instantiated or updated from, then the owners appended by individual
+// The owners one executable graph holds: the resource owners of the definition
+// it was instantiated or updated from, then the owners appended by individual
 // executable-node updates. Inheriting DeferredCleanupItem lets a stream
 // callback hand a retired set to the main thread without destroying owners on
 // the callback thread.
@@ -265,14 +266,65 @@ GraphExecBox::~GraphExecBox() noexcept
     retry_deferred_cleanup();
 }
 
-// The owners of every attachment in the hierarchy of h_source, as a fresh set.
-std::unique_ptr<ExecOwners>
-snapshot_owners(const GraphHandle &h_source)
-{
-    auto owners = std::make_unique<ExecOwners>();
-    graph_collect_owners(h_source, owners->owners);
-    return owners;
-}
+// Takes the CUDA user objects of a definition hierarchy off its graphs for one
+// CUDA call that copies the hierarchy into an executable graph: instantiation,
+// a whole-graph update, or the update of a child-graph node. CUDA copies the
+// user object references a graph holds at the time of the call, so the exec
+// receives none; it shares the resource owners directly. The references go
+// back to the graphs afterwards, so that copies made through the driver API
+// still carry them.
+//
+// Between detach() and reattach() this object holds one reference to each user
+// object, so no attachment is destroyed. The window is a mutation of the
+// definition: like every other one, it needs the caller's synchronization.
+class DetachedUserObjects {
+   public:
+    explicit DetachedUserObjects(std::vector<GraphUserObjectRef> refs) noexcept : refs_(std::move(refs)) {}
+    DetachedUserObjects(const DetachedUserObjects &) = delete;
+    DetachedUserObjects &operator=(const DetachedUserObjects &) = delete;
+
+    ~DetachedUserObjects() noexcept { reattach(); }
+
+    // Stops at the first failure. The destructor returns what was detached.
+    CUresult
+    detach() noexcept
+    {
+        GILReleaseGuard gil;
+        for (; detached_ < refs_.size(); ++detached_) {
+            const GraphUserObjectRef &ref = refs_[detached_];
+            CUresult status = DRIVER_CALL(cuUserObjectRetain, ref.object, 1);
+            if (status != CUDA_SUCCESS) {
+                return status;
+            }
+            status = DRIVER_CALL(cuGraphReleaseUserObject, ref.graph, ref.object, 1);
+            if (status != CUDA_SUCCESS) {
+                pw_cuUserObjectRelease(ref.object, 1);
+                return status;
+            }
+        }
+        return CUDA_SUCCESS;
+    }
+
+    void
+    reattach() noexcept
+    {
+        GILReleaseGuard gil;
+        while (detached_ > 0) {
+            const GraphUserObjectRef &ref = refs_[--detached_];
+            // Moves the reference held here back to the graph. On failure the
+            // reference stays with the user object, which leaks the attachment.
+            report_cuda_error(
+                "cuGraphRetainUserObject",
+                DRIVER_CALL(cuGraphRetainUserObject, ref.graph, ref.object, 1, CU_GRAPH_USER_OBJECT_MOVE),
+                "failed while returning an attachment to its graph definition; the attachment was leaked"
+            );
+        }
+    }
+
+   private:
+    std::vector<GraphUserObjectRef> refs_;
+    std::size_t detached_ = 0;
+};
 
 }  // namespace
 
@@ -283,6 +335,9 @@ struct PreparedExecAttachmentState {
     GraphExecHandle h_exec;
     ExecOwners *owners = nullptr;
     size_t original_size = 0;
+    // Set for a child-graph update: returns the child's user objects to its
+    // graphs when the transaction ends, committed or not.
+    std::unique_ptr<DetachedUserObjects> detached;
 
     PreparedExecAttachmentState(GraphExecHandle h_exec_, ExecOwners *owners_, size_t original_size_)
         : h_exec(std::move(h_exec_)), owners(owners_), original_size(original_size_)
@@ -315,12 +370,19 @@ create_graph_exec_handle(const GraphHandle &h_source, CUDA_GRAPH_INSTANTIATE_PAR
     // Allocate the owner before CUDA creates the exec, so that nothing can
     // fail between the two.
     auto box = std::make_shared<GraphExecBox>();
-    box->owners = snapshot_owners(h_source);
+    box->owners = std::make_unique<ExecOwners>();
+    std::vector<GraphUserObjectRef> user_objects;
+    graph_collect_attachments(h_source, user_objects, box->owners->owners);
+    DetachedUserObjects detached(std::move(user_objects));
 
     CUgraphExec graph_exec = nullptr;
     {
         GILReleaseGuard gil;
-        err = DRIVER_CALL(cuGraphInstantiateWithParams, &graph_exec, *h_source, params);
+        err = detached.detach();
+        if (err == CUDA_SUCCESS) {
+            err = DRIVER_CALL(cuGraphInstantiateWithParams, &graph_exec, *h_source, params);
+        }
+        detached.reattach();
     }
     if (err != CUDA_SUCCESS) {
         return {};
@@ -353,7 +415,10 @@ graph_exec_update(const GraphExecHandle &h_exec, const GraphHandle &h_source, CU
 
     // Everything that can fail to allocate happens before CUDA changes the exec.
     ensure_deferred_cleanup_ready();
-    std::unique_ptr<ExecOwners> fresh = snapshot_owners(h_source);
+    auto fresh = std::make_unique<ExecOwners>();
+    std::vector<GraphUserObjectRef> user_objects;
+    graph_collect_attachments(h_source, user_objects, fresh->owners);
+    DetachedUserObjects detached(std::move(user_objects));
     box->owners->owners.reserve(box->owners->owners.size() + fresh->owners.size());
     std::vector<DeallocationStream> streams;
     {
@@ -364,7 +429,11 @@ graph_exec_update(const GraphExecHandle &h_exec, const GraphHandle &h_source, CU
     CUresult status;
     {
         GILReleaseGuard gil;
-        status = DRIVER_CALL(cuGraphExecUpdate, box->resource, *h_source, result_info);
+        status = detached.detach();
+        if (status == CUDA_SUCCESS) {
+            status = DRIVER_CALL(cuGraphExecUpdate, box->resource, *h_source, result_info);
+        }
+        detached.reattach();
     }
     if (status != CUDA_SUCCESS) {
         // CUDA may have applied a part of the update: keep the owners of both
@@ -411,11 +480,13 @@ graph_exec_track_launch(const GraphExecHandle &h_exec, const StreamHandle &h_str
         }
     }
     const std::thread::id tid = stream == CU_STREAM_PER_THREAD ? std::this_thread::get_id() : std::thread::id{};
+    // A stream is identified by its CUstream, not by its handle: each launch on
+    // a stream that another library owns arrives with a new handle.
     const auto same_stream = [&](const DeallocationStream &ds) noexcept {
-        if (!is_token) {
-            return ds.h_stream.get() == h_stream.get();
+        if (as_cu(ds.h_stream) != stream) {
+            return false;
         }
-        return as_cu(ds.h_stream) == stream && as_cu(get_stream_context(ds.h_stream)) == current && ds.ptds_tid == tid;
+        return !is_token || (as_cu(get_stream_context(ds.h_stream)) == current && ds.ptds_tid == tid);
     };
 
     {
@@ -516,6 +587,48 @@ graph_prepare_exec_attachment(
     }
     if (owner1) {
         owners->owners.emplace_back(std::move(owner1));
+    }
+    *out_prepared = std::move(prepared);
+    return CUDA_SUCCESS;
+}
+
+CUresult
+graph_prepare_exec_child_graph(
+    const GraphExecHandle &h_exec, const GraphHandle &h_child, PreparedExecAttachment *out_prepared
+)
+{
+    if (!out_prepared) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    out_prepared->reset();
+    if (!h_exec || !h_child || !*h_child) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    GraphExecBox *box = get_exec_box(h_exec);
+    if (!box->resource) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+
+    std::vector<GraphUserObjectRef> user_objects;
+    std::vector<OpaqueHandle> child_owners;
+    graph_collect_attachments(h_child, user_objects, child_owners);
+
+    ExecOwners *owners = box->owners.get();
+    const size_t original_size = owners->owners.size();
+    // Reserve before staging so that rollback and commit cannot allocate.
+    owners->owners.reserve(original_size + child_owners.size());
+    PreparedExecAttachment prepared(
+        new PreparedExecAttachmentState(h_exec, owners, original_size),
+        PreparedExecAttachmentDeleter{rollback_prepared_exec_attachment}
+    );
+    prepared->detached = std::make_unique<DetachedUserObjects>(std::move(user_objects));
+    for (OpaqueHandle &owner : child_owners) {
+        owners->owners.emplace_back(std::move(owner));
+    }
+    const CUresult status = prepared->detached->detach();
+    if (status != CUDA_SUCCESS) {
+        return status;  // Dropping `prepared` restores the graphs and the owner set.
     }
     *out_prepared = std::move(prepared);
     return CUDA_SUCCESS;

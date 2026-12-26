@@ -54,10 +54,10 @@ from cuda.core._rt cimport (
     graph_commit_exec_attachment,
     graph_get_attachment,
     graph_node_get_graph,
-    graph_owner_snapshot,
     graph_prepare_attachment,
     graph_prepare_child_graph_update,
     graph_prepare_exec_attachment,
+    graph_prepare_exec_child_graph,
     make_opaque_py,
 )
 from cuda.core._utils.cuda_utils cimport HANDLE_RETURN, _parse_fill_value
@@ -165,6 +165,40 @@ cdef void _set_executable_node_params(
             graph_exec, node, params)
     if status == cydriver.CUDA_SUCCESS:
         graph_commit_exec_attachment(prepared)
+    HANDLE_RETURN(status)
+
+
+cdef void _set_executable_child_graph(
+        const GraphExecHandle& h_exec,
+        const GraphNodeHandle& h_node,
+        const GraphHandle& h_child) except *:
+    _require_graph_node_update_support()
+
+    cdef cydriver.CUgraphExec graph_exec = as_cu(h_exec)
+    cdef cydriver.CUgraphNode node = as_cu(h_node)
+    if graph_exec == NULL:
+        raise RuntimeError("Graph has been closed")
+    if node == NULL:
+        raise RuntimeError("GraphNode has been destroyed")
+
+    cdef cydriver.CUgraphNodeParams params
+    c_memset(&params, 0, sizeof(params))
+    params.type = cydriver.CU_GRAPH_NODE_TYPE_GRAPH
+    params.graph.graph = as_cu(h_child)
+
+    # CUDA copies the child's nodes into the executable graph, which must then
+    # keep the resources those nodes refer to.
+    cdef PreparedExecAttachment prepared
+    HANDLE_RETURN(graph_prepare_exec_child_graph(h_exec, h_child, &prepared))
+
+    cdef cydriver.CUresult status
+    with nogil:
+        status = cydriver.cuGraphExecNodeSetParams(
+            graph_exec, node, &params)
+    if status == cydriver.CUDA_SUCCESS:
+        graph_commit_exec_attachment(prepared)
+    else:
+        prepared.reset()
     HANDLE_RETURN(status)
 
 
@@ -1645,15 +1679,8 @@ cdef class ExecutableChildGraphNode(ExecutableGraphNode):
     def update(self, GraphDefinition child not None: GraphDefinition) -> None:
         """Replace the embedded graph parameters for future launches."""
         GD_check_valid(child)
-        cdef cydriver.CUgraphNodeParams params
-        c_memset(&params, 0, sizeof(params))
-        params.type = cydriver.CU_GRAPH_NODE_TYPE_GRAPH
-        params.graph.graph = as_cu(child._h_graph)
-        # CUDA copies the child's nodes into the executable graph, which must
-        # then keep the resources those nodes refer to.
-        _set_executable_node_params(
-            self._h_graph_exec, self._h_node, &params,
-            graph_owner_snapshot(child._h_graph))
+        _set_executable_child_graph(
+            self._h_graph_exec, self._h_node, child._h_graph)
 
 
 cdef class ExecutableEventRecordNode(ExecutableGraphNode):

@@ -109,6 +109,11 @@ namespace cuda_core::rt {
     X(cuGraphInstantiateWithParams, 12000)                                      \
     X(cuGraphExecUpdate, 12000)                                                 \
     X(cuGraphExecDestroy, 10000)                                                \
+    X(cuUserObjectCreate, 11030)                                                \
+    X(cuUserObjectRetain, 11030)                                                \
+    X(cuUserObjectRelease, 11030)                                               \
+    X(cuGraphRetainUserObject, 11030)                                           \
+    X(cuGraphReleaseUserObject, 11030)                                          \
     X(cuGraphNodeFindInClone, 10000)                                            \
     X(cuGraphChildGraphNodeGetGraph, 10000)                                     \
     /* Linker */                                                                \

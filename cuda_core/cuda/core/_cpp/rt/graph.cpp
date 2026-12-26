@@ -66,11 +66,7 @@ graph_node_set_params(
 namespace {
 
 struct NodeAttachment;
-// Shared owner of one immutable bundle. Every graph that uses a parameter
-// version holds one reference: a definition, its clones, and the executable
-// graphs instantiated from them.
-using AttachmentHandle = std::shared_ptr<const NodeAttachment>;
-using GraphAttachmentMap = std::map<CUgraphNode, AttachmentHandle>;
+using GraphAttachmentMap = std::map<CUgraphNode, NodeAttachment *>;
 
 struct GraphHierarchy;
 
@@ -112,9 +108,7 @@ struct GraphBox : GraphBoxBase {
     GraphHierarchy *hierarchy = nullptr;  // Non-owning back-reference.
     GraphBox *parent = nullptr;           // Null for the root graph.
     CUgraphNode owner_node = nullptr;     // Node in parent that owns this graph.
-    GraphAttachmentMap attachments;       // Owners of each node's current parameters.
-    // Owners of nodes that CUDA created but cuda.core could not identify.
-    std::list<AttachmentHandle> anonymous;
+    GraphAttachmentMap attachments;       // Non-owning attachment index.
     HandleRegistry<CUgraphNode, GraphNodeHandle> node_handles;
     // See REGISTRY_DESIGN.md (Level 1: Driver Handle -> Resource Handle)
     HandleRegistry<ChildGraphKey, GraphHandle, ChildGraphKeyHash> children;  // Direct child graphs.
@@ -142,7 +136,10 @@ struct GraphHierarchy {
 };
 
 // Immutable resource owners for one version of a graph node's parameters.
-struct NodeAttachment {
+// Inheriting DeferredCleanupItem lets CUDA's user-object destructor enqueue
+// the payload without destroying owners on the callback thread.
+struct NodeAttachment : DeferredCleanupItem {
+    CUuserObject object = nullptr;
     std::array<OpaqueHandle, 2> owners;
 
     NodeAttachment(OpaqueHandle owner0, OpaqueHandle owner1) : owners{std::move(owner0), std::move(owner1)} {}
@@ -217,20 +214,17 @@ struct StagedGraphMetadata {
 };
 using StagedGraphMetadataList = std::vector<StagedGraphMetadata>;
 
-// Copy a source hierarchy into detached metadata before CUDA mutation. The
-// copies share ownership of the source's attachments.
+// Copy a source hierarchy into detached metadata before CUDA mutation.
 void
 stage_graph_metadata(
     const GraphBox &source,
     GraphBox &clone,
     GraphAttachmentMap &attachments,
-    std::list<AttachmentHandle> &anonymous,
     std::list<GraphBox> &subgraphs,
     StagedGraphMetadataList &staged
 )
 {
     attachments = source.attachments;
-    anonymous = source.anonymous;
     staged.push_back({&source, &clone, &attachments});
 
     for (const GraphBox &source_child : source.hierarchy->graphs) {
@@ -238,31 +232,7 @@ stage_graph_metadata(
             continue;
         }
         GraphBox &cloned_child = subgraphs.emplace_back(nullptr, clone.hierarchy, &clone, nullptr);
-        stage_graph_metadata(
-            source_child,
-            cloned_child,
-            cloned_child.attachments,
-            cloned_child.anonymous,
-            subgraphs,
-            staged
-        );
-    }
-}
-
-// Append one reference to every attachment in the hierarchy rooted at source.
-void
-collect_owners(const GraphBox &source, std::vector<OpaqueHandle> &owners)
-{
-    for (const auto &entry : source.attachments) {
-        owners.emplace_back(entry.second);
-    }
-    for (const AttachmentHandle &attachment : source.anonymous) {
-        owners.emplace_back(attachment);
-    }
-    for (const GraphBox &child : source.hierarchy->graphs) {
-        if (child.parent == &source && child.resource) {
-            collect_owners(child, owners);
-        }
+        stage_graph_metadata(source_child, cloned_child, cloned_child.attachments, subgraphs, staged);
     }
 }
 
@@ -295,7 +265,43 @@ rekey_graph_metadata(StagedGraphMetadataList &staged)
     return CUDA_SUCCESS;
 }
 
+// Collect what an executable graph made from the hierarchy rooted at source
+// needs: the user objects that the graphs retain for their attachments, and
+// one reference to each resource owner.
+void
+collect_attachments(
+    const GraphBox &source, std::vector<GraphUserObjectRef> &user_objects, std::vector<OpaqueHandle> &owners
+)
+{
+    for (const auto &entry : source.attachments) {
+        const NodeAttachment *attachment = entry.second;
+        user_objects.push_back({source.resource, attachment->object});
+        for (const OpaqueHandle &owner : attachment->owners) {
+            if (owner) {
+                owners.push_back(owner);
+            }
+        }
+    }
+    for (const GraphBox &child : source.hierarchy->graphs) {
+        if (child.parent == &source && child.resource) {
+            collect_attachments(child, user_objects, owners);
+        }
+    }
+}
+
 }  // namespace
+
+namespace detail {
+void
+graph_collect_attachments(
+    const GraphHandle &h_graph, std::vector<GraphUserObjectRef> &user_objects, std::vector<OpaqueHandle> &owners
+)
+{
+    if (h_graph && *h_graph) {
+        collect_attachments(*get_box(h_graph), user_objects, owners);
+    }
+}
+}  // namespace detail
 
 OpaqueHandle
 make_opaque_py(PyObject *obj)
@@ -311,15 +317,13 @@ make_opaque_malloc(void *buf)
 }
 
 // State held by PreparedAttachment between preparation and commit. It keeps the
-// graph alive, owns the replacement, and holds a preallocated map entry and a
-// preallocated list entry so commit cannot allocate. Destroying
-// PreparedAttachment drops the replacement unless graph_commit_attachment
-// publishes it.
+// graph alive, tracks the graph-retained replacement, and holds a preallocated
+// map entry so commit cannot allocate. Destroying PreparedAttachment rolls back
+// the staged user-object retain unless graph_commit_attachment publishes it.
 struct PreparedAttachmentState {
     GraphHandle h_graph;
-    AttachmentHandle replacement;
+    NodeAttachment *replacement = nullptr;
     GraphAttachmentMap::node_type replacement_entry;
-    std::list<AttachmentHandle> anonymous_entry;
 
     explicit PreparedAttachmentState(GraphHandle h_graph_) : h_graph(std::move(h_graph_)) {}
 };
@@ -327,6 +331,16 @@ struct PreparedAttachmentState {
 static void
 rollback_prepared_attachment(PreparedAttachmentState *state) noexcept
 {
+    if (!state) {
+        return;
+    }
+    if (state->replacement) {
+        GraphBox *box = get_box(state->h_graph);
+        if (box->resource) {
+            GILReleaseGuard gil;
+            pw_cuGraphReleaseUserObject(box->resource, state->replacement->object, 1);
+        }
+    }
     delete state;
 }
 
@@ -433,7 +447,6 @@ graph_prepare_child_graph_update(
         *source,
         replacement_root,
         replacement_root.attachments,
-        replacement_root.anonymous,
         prepared->replacement,
         prepared->staged
     );
@@ -548,11 +561,47 @@ graph_prepare_attachment(
         PreparedAttachmentDeleter{rollback_prepared_attachment}
     );
     if (owner0 || owner1) {
-        prepared->replacement = std::make_shared<const NodeAttachment>(std::move(owner0), std::move(owner1));
+        ensure_deferred_cleanup_ready();
+        prepared->replacement = new NodeAttachment(std::move(owner0), std::move(owner1));
         GraphAttachmentMap staged;
-        staged.emplace(nullptr, prepared->replacement);
-        prepared->replacement_entry = staged.extract(staged.begin());
-        prepared->anonymous_entry.push_back(prepared->replacement);
+        try {
+            staged.emplace(nullptr, prepared->replacement);
+            prepared->replacement_entry = staged.extract(staged.begin());
+        }
+        catch (...) {
+            delete prepared->replacement;
+            prepared->replacement = nullptr;
+            throw;
+        }
+        auto *cleanup_item = static_cast<DeferredCleanupItem *>(prepared->replacement);
+
+        CUuserObject object = nullptr;
+        CUresult status;
+        {
+            GILReleaseGuard gil;
+            status = DRIVER_CALL(
+                cuUserObjectCreate,
+                &object,
+                cleanup_item,
+                reinterpret_cast<CUhostFn>(enqueue_cleanup),
+                1,
+                CU_USER_OBJECT_NO_DESTRUCTOR_SYNC
+            );
+            if (status != CUDA_SUCCESS) {
+                prepared->replacement_entry.mapped() = nullptr;
+                delete prepared->replacement;
+                prepared->replacement = nullptr;
+                return status;
+            }
+            prepared->replacement->object = object;
+            status = DRIVER_CALL(cuGraphRetainUserObject, box->resource, object, 1, CU_GRAPH_USER_OBJECT_MOVE);
+            if (status != CUDA_SUCCESS) {
+                prepared->replacement_entry.mapped() = nullptr;
+                prepared->replacement = nullptr;
+                pw_cuUserObjectRelease(object, 1);
+                return status;
+            }
+        }
     }
 
     *out_prepared = std::move(prepared);
@@ -573,14 +622,14 @@ graph_commit_attachment(PreparedAttachment &prepared, CUgraphNode node)
         return CUDA_ERROR_INVALID_VALUE;
     }
     if (!node) {
-        box->anonymous.splice(box->anonymous.end(), prepared->anonymous_entry);
         delete prepared.release();
         return CUDA_SUCCESS;
     }
 
-    // Publish the replacement or removal before dropping the previous
-    // attachment: that release can destroy the previous owners.
-    AttachmentHandle previous;
+    // Publish the replacement or removal before releasing the previous graph
+    // reference; that release can make the previous payload eligible for
+    // destruction.
+    NodeAttachment *previous = nullptr;
     auto it = box->attachments.find(node);
     if (it == box->attachments.end()) {
         if (prepared->replacement) {
@@ -594,7 +643,7 @@ graph_commit_attachment(PreparedAttachment &prepared, CUgraphNode node)
         }
     }
     else {
-        previous = std::move(it->second);
+        previous = it->second;
         if (prepared->replacement) {
             it->second = prepared->replacement;
         }
@@ -604,7 +653,11 @@ graph_commit_attachment(PreparedAttachment &prepared, CUgraphNode node)
     }
 
     delete prepared.release();
-    return CUDA_SUCCESS;
+    if (!previous) {
+        return CUDA_SUCCESS;
+    }
+    GILReleaseGuard gil;
+    return DRIVER_CALL(cuGraphReleaseUserObject, box->resource, previous->object, 1);
 }
 
 static CUresult
@@ -614,10 +667,9 @@ copy_graph_metadata(const GraphHandle &h_clone, const GraphBox &source, bool clo
     // Stage the clone metadata off-hierarchy before cloning a root, or before
     // binding metadata to a graph that CUDA has already embedded.
     GraphAttachmentMap attachments;
-    std::list<AttachmentHandle> anonymous;
     std::list<GraphBox> subgraphs;
     StagedGraphMetadataList staged;
-    stage_graph_metadata(source, *clone, attachments, anonymous, subgraphs, staged);
+    stage_graph_metadata(source, *clone, attachments, subgraphs, staged);
 
     std::vector<GraphHandle> handles;
     handles.reserve(subgraphs.size());
@@ -641,7 +693,6 @@ copy_graph_metadata(const GraphHandle &h_clone, const GraphBox &source, bool clo
     }
 
     clone->attachments.swap(attachments);
-    clone->anonymous.splice(clone->anonymous.end(), anonymous);
     if (subgraphs.empty()) {
         return CUDA_SUCCESS;
     }
@@ -688,27 +739,6 @@ graph_clone_attachments(const GraphHandle &h_clone, const GraphHandle &h_source)
     return copy_graph_metadata(h_clone, *get_box(h_source), false);
 }
 
-namespace detail {
-void
-graph_collect_owners(const GraphHandle &h_graph, std::vector<OpaqueHandle> &owners)
-{
-    if (h_graph && *h_graph) {
-        collect_owners(*get_box(h_graph), owners);
-    }
-}
-}  // namespace detail
-
-OpaqueHandle
-graph_owner_snapshot(const GraphHandle &h_graph)
-{
-    auto owners = std::make_shared<std::vector<OpaqueHandle>>();
-    detail::graph_collect_owners(h_graph, *owners);
-    if (owners->empty()) {
-        return {};
-    }
-    return owners;
-}
-
 namespace {
 struct GraphNodeBox {
     mutable CUgraphNode resource;
@@ -741,7 +771,6 @@ retire_graph(GraphHierarchy &hierarchy, std::list<GraphBox>::iterator graph) noe
         graph->resource = nullptr;
     }
     graph->attachments.clear();
-    graph->anonymous.clear();
     hierarchy.graveyard.splice(hierarchy.graveyard.end(), hierarchy.graphs, graph);
 }
 

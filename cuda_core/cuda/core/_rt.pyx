@@ -242,8 +242,6 @@ cdef extern from "_cpp/rt/rt.hpp" namespace "cuda_core::rt":
         PreparedAttachment& prepared, cydriver.CUgraphNode node) except+
     cydriver.CUresult graph_clone_attachments "cuda_core::rt::graph_clone_attachments" (
         const GraphHandle& h_clone, const GraphHandle& h_source) except+
-    OpaqueHandle graph_owner_snapshot "cuda_core::rt::graph_owner_snapshot" (
-        const GraphHandle& h_graph) except+
     cydriver.CUresult graph_prepare_child_graph_update "cuda_core::rt::graph_prepare_child_graph_update" (
         const GraphHandle& h_parent, const GraphHandle& h_old_child,
         cydriver.CUgraphNode owner_node, const GraphHandle& h_source,
@@ -269,6 +267,10 @@ cdef extern from "_cpp/rt/rt.hpp" namespace "cuda_core::rt":
         const GraphExecHandle& h_exec,
         OpaqueHandle owner0,
         OpaqueHandle owner1,
+        PreparedExecAttachment* out_prepared) except+
+    cydriver.CUresult graph_prepare_exec_child_graph "cuda_core::rt::graph_prepare_exec_child_graph" (
+        const GraphExecHandle& h_exec,
+        const GraphHandle& h_child,
         PreparedExecAttachment* out_prepared) except+
     void graph_commit_exec_attachment "cuda_core::rt::graph_commit_exec_attachment" (
         PreparedExecAttachment& prepared) noexcept
