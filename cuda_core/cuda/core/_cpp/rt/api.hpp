@@ -83,8 +83,9 @@ StreamHandle create_stream_handle(const ContextHandle &h_ctx, unsigned int flags
 // Caller is responsible for keeping the stream's context alive.
 StreamHandle create_stream_handle_ref(CUstream stream);
 
-// Initialize the process-lifetime CUDA user-object cleanup queue. Called once
-// from module initialization while Python is fully initialized.
+// Initialize the process-lifetime queue that releases owners handed over by
+// CUDA callbacks. Called once from module initialization while Python is
+// fully initialized.
 // Implemented in py_deferred_cleanup.cpp
 void initialize_deferred_cleanup();
 // Implemented in py_deferred_cleanup.cpp
@@ -457,31 +458,47 @@ void invalidate_root_graph_state(const GraphHandle &h_root) noexcept;
 // ============================================================================
 
 // Create an owning exec handle by calling cuGraphInstantiateWithParams.
-// A fresh attachment accumulator is retained on h_source first, because CUDA
-// propagates user object references only at instantiation; an exec cannot
-// receive them afterwards. The exec is the sole owner once this returns.
-// When the last reference is released, cuGraphExecDestroy is called
-// automatically.
+// The exec shares the resource owners of the hierarchy of h_source and
+// receives none of its CUDA user objects: an executable graph with a user
+// object raises a device interrupt at every launch. When the last reference
+// is released, cuGraphExecDestroy is called automatically, and the owners are
+// released once the launches made through graph_exec_launch have finished.
 // Returns empty handle on error (caller must check). The caller reads
 // params->result_out for the specific instantiation failure and
 // get_last_error() for a driver status.
 GraphExecHandle create_graph_exec_handle(const GraphHandle &h_source, CUDA_GRAPH_INSTANTIATE_PARAMS *params);
 
-// Update h_exec in place by calling cuGraphExecUpdate, and publish a fresh
-// accumulator when CUDA accepts the update. Writes result_info for the caller.
+// Update h_exec in place by calling cuGraphExecUpdate. When CUDA accepts the
+// update, the exec takes the resource owners of h_source and retires its
+// previous owners. Writes result_info for the caller.
 CUresult graph_exec_update(
     const GraphExecHandle &h_exec, const GraphHandle &h_source, CUgraphExecUpdateResultInfo *result_info
 );
 
-// Append owners before an executable-node mutation. The accumulator grows
-// because CUDA cannot attach user objects to an exec after instantiation, so
-// old owners stay reachable. Dropping the transaction restores the accumulator
-// to its original size.
+// Launch h_exec on h_stream by calling cuGraphLaunch, and record the stream
+// first. The owners of h_exec then outlive the launch: they are released only
+// after the stream of the most recent launch has passed the point where the
+// exec was destroyed or updated.
+CUresult graph_exec_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream);
+
+// Append owners before an executable-node mutation. The owner set only grows:
+// cuda.core cannot map an executable node back to the owners it replaces, so
+// old owners stay reachable. Dropping the transaction restores the set to its
+// original size.
 CUresult graph_prepare_exec_attachment(
     const GraphExecHandle &h_exec, OpaqueHandle owner0, OpaqueHandle owner1, PreparedExecAttachment *out_prepared
 );
 
-// Keep the owners added by graph_prepare_exec_attachment.
+// Prepare the update of an executable child-graph node from h_child: append
+// the resource owners of the hierarchy of h_child, and take its CUDA user
+// objects off its graphs until the transaction ends, so that CUDA does not
+// copy them into the exec.
+CUresult graph_prepare_exec_child_graph(
+    const GraphExecHandle &h_exec, const GraphHandle &h_child, PreparedExecAttachment *out_prepared
+);
+
+// Keep the owners added by graph_prepare_exec_attachment or
+// graph_prepare_exec_child_graph.
 void graph_commit_exec_attachment(PreparedExecAttachment &prepared) noexcept;
 
 // ============================================================================

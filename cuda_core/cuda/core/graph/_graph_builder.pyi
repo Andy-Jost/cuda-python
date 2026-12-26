@@ -486,6 +486,11 @@ class Graph:
             This handle is a Python object. To get the memory address of the underlying C
             handle, call ``int()`` on the returned object.
 
+            A launch of this handle through the driver API is not recorded. Keep this
+            :class:`Graph` alive until such a launch has finished: the resources that
+            the graph retains are released when its launches through :meth:`launch`
+            have finished.
+
         """
     @overload
     def __getitem__(self, node: KernelNode) -> ExecutableKernelNode: ...

@@ -264,10 +264,16 @@ cdef extern from "_cpp/rt/rt.hpp" namespace "cuda_core::rt":
         const GraphExecHandle& h_exec,
         const GraphHandle& h_source,
         cydriver.CUgraphExecUpdateResultInfo* result_info) except+
+    cydriver.CUresult graph_exec_launch "cuda_core::rt::graph_exec_launch" (
+        const GraphExecHandle& h_exec, const StreamHandle& h_stream) except+
     cydriver.CUresult graph_prepare_exec_attachment "cuda_core::rt::graph_prepare_exec_attachment" (
         const GraphExecHandle& h_exec,
         OpaqueHandle owner0,
         OpaqueHandle owner1,
+        PreparedExecAttachment* out_prepared) except+
+    cydriver.CUresult graph_prepare_exec_child_graph "cuda_core::rt::graph_prepare_exec_child_graph" (
+        const GraphExecHandle& h_exec,
+        const GraphHandle& h_child,
         PreparedExecAttachment* out_prepared) except+
     void graph_commit_exec_attachment "cuda_core::rt::graph_commit_exec_attachment" (
         PreparedExecAttachment& prepared) noexcept

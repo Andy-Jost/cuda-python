@@ -265,7 +265,43 @@ rekey_graph_metadata(StagedGraphMetadataList &staged)
     return CUDA_SUCCESS;
 }
 
+// Collect what an executable graph made from the hierarchy rooted at source
+// needs: the user objects that the graphs retain for their attachments, and
+// one reference to each resource owner.
+void
+collect_attachments(
+    const GraphBox &source, std::vector<GraphUserObjectRef> &user_objects, std::vector<OpaqueHandle> &owners
+)
+{
+    for (const auto &entry : source.attachments) {
+        const NodeAttachment *attachment = entry.second;
+        user_objects.push_back({source.resource, attachment->object});
+        for (const OpaqueHandle &owner : attachment->owners) {
+            if (owner) {
+                owners.push_back(owner);
+            }
+        }
+    }
+    for (const GraphBox &child : source.hierarchy->graphs) {
+        if (child.parent == &source && child.resource) {
+            collect_attachments(child, user_objects, owners);
+        }
+    }
+}
+
 }  // namespace
+
+namespace detail {
+void
+graph_collect_attachments(
+    const GraphHandle &h_graph, std::vector<GraphUserObjectRef> &user_objects, std::vector<OpaqueHandle> &owners
+)
+{
+    if (h_graph && *h_graph) {
+        collect_attachments(*get_box(h_graph), user_objects, owners);
+    }
+}
+}  // namespace detail
 
 OpaqueHandle
 make_opaque_py(PyObject *obj)

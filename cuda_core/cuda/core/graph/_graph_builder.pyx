@@ -45,6 +45,7 @@ from cuda.core._rt cimport (
     get_last_error,
     graph_clone_attachments,
     graph_commit_attachment,
+    graph_exec_launch,
     graph_exec_update,
     graph_prepare_attachment,
     invalidate_child_graph_state,
@@ -1283,6 +1284,11 @@ cdef class Graph:
             This handle is a Python object. To get the memory address of the underlying C
             handle, call ``int()`` on the returned object.
 
+            A launch of this handle through the driver API is not recorded. Keep this
+            :class:`Graph` alive until such a launch has finished: the resources that
+            the graph retains are released when its launches through :meth:`launch`
+            have finished.
+
         """
         return as_py(self._h_graph_exec)
 
@@ -1378,10 +1384,9 @@ cdef class Graph:
         """
         Graph_check_open(self)
         cdef Stream s = Stream_accept(stream)
-        cdef cydriver.CUgraphExec c_exec = as_cu(self._h_graph_exec)
-        cdef cydriver.CUstream c_stream = as_cu(s._h_stream)
-        with nogil:
-            HANDLE_RETURN(cydriver.cuGraphLaunch(c_exec, c_stream))
+        # The handle layer records the stream, so that the resources this
+        # graph retains outlive the launch. It releases the GIL for the call.
+        HANDLE_RETURN(graph_exec_launch(self._h_graph_exec, s._h_stream))
 
 
 cdef inline int Graph_check_open(Graph self) except -1:

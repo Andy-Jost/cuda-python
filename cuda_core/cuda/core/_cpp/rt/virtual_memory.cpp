@@ -238,13 +238,14 @@ va_mapping_allocation(const VaMappingHandle &h) noexcept
 // Ranges
 // ============================================================================
 
+namespace detail {
 // True when synchronizing `stream` would disturb a graph capture: the stream
 // is capturing, or it is the legacy stream while a blocking stream in its
 // context is capturing (the query reports that as
 // CUDA_ERROR_STREAM_CAPTURE_IMPLICIT). cuStreamSynchronize would invalidate
 // such a capture; cuStreamIsCapturing does not. It is the query
 // cuStreamGetCaptureInfo makes first, with one signature on every CUDA major.
-static bool
+bool
 sync_would_disturb_capture(CUstream stream) noexcept
 {
     CUstreamCaptureStatus status = CU_STREAM_CAPTURE_STATUS_NONE;
@@ -254,6 +255,7 @@ sync_would_disturb_capture(CUstream stream) noexcept
     }
     return result == CUDA_SUCCESS && status == CU_STREAM_CAPTURE_STATUS_ACTIVE;
 }
+}  // namespace detail
 
 // Synchronize a recorded deallocation stream with its bound context current,
 // then restore the caller's context. Modeled on cleanup_in_context, with a

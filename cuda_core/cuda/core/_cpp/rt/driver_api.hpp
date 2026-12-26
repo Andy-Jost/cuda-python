@@ -105,8 +105,10 @@ namespace cuda_core::rt {
     X(cuGraphDestroy, 10000)                                                    \
     X(cuGraphInstantiateWithParams, 12000)                                      \
     X(cuGraphExecUpdate, 12000)                                                 \
+    X(cuGraphLaunch, 10000)                                                     \
     X(cuGraphExecDestroy, 10000)                                                \
     X(cuUserObjectCreate, 11030)                                                \
+    X(cuUserObjectRetain, 11030)                                                \
     X(cuUserObjectRelease, 11030)                                               \
     X(cuGraphRetainUserObject, 11030)                                           \
     X(cuGraphReleaseUserObject, 11030)                                          \
@@ -138,6 +140,7 @@ namespace cuda_core::rt {
     X(cuMemImportFromShareableHandle, 10020)                                    \
     /* cuda-bindings requests 7000 (PTDS) or 2000 (legacy) */                   \
     X(cuStreamSynchronize, 7000)                                                \
+    X(cuStreamQuery, 7000)                                                      \
     X(cuStreamIsCapturing, 10000)                                               \
     X(cuLaunchHostFunc, 10000)                                                  \
     X(cuThreadExchangeStreamCaptureMode, 10010)

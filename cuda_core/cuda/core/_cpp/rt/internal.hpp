@@ -16,6 +16,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace cuda_core::rt::detail {
 
@@ -63,6 +64,26 @@ ContextHandle deallocation_context(const DeallocationStream &stream) noexcept;
 // Implemented in stream.cpp. Not noexcept: binding a default-stream token
 // allocates. May throw std::bad_alloc.
 bool make_deallocation_stream(const StreamHandle &h, DeallocationStream &out);
+
+// Implemented in virtual_memory.cpp. True when a query of `stream`, or a wait
+// for it, would disturb a graph capture: the stream is capturing, or it is the
+// legacy stream while a blocking stream in its context is capturing.
+bool sync_would_disturb_capture(CUstream stream) noexcept;
+
+// One reference that a graph of a definition hierarchy holds on the CUDA user
+// object of a node attachment.
+struct GraphUserObjectRef {
+    CUgraph graph;
+    CUuserObject object;
+};
+
+// Implemented in graph.cpp. Collect, for the hierarchy of h_graph, the user
+// object references its graphs hold for their attachments and one reference to
+// each resource owner. An executable graph made from the hierarchy keeps the
+// owners and must not receive the user objects (see graph_exec.cpp).
+void graph_collect_attachments(
+    const GraphHandle &h_graph, std::vector<GraphUserObjectRef> &user_objects, std::vector<OpaqueHandle> &owners
+);
 
 // Implemented in virtual_memory.cpp. Synchronize the stream a VMM buffer
 // recorded before its mappings are released. Skips the sync, with a report
@@ -155,7 +176,7 @@ const WarnOnFailure<p_nvrtcDestroyProgram, FnTable::nvrtc> pw_nvrtcDestroyProgra
 const WarnOnFailure<p_nvvmDestroyProgram, FnTable::nvvm> pw_nvvmDestroyProgram{"nvvmDestroyProgram"};
 const WarnOnFailure<p_nvJitLinkDestroy, FnTable::nvjitlink> pw_nvJitLinkDestroy{"nvJitLinkDestroy"};
 
-// Intrusive base for payloads transferred out of CUDA's callback.
+// Intrusive base for payloads transferred out of a CUDA callback.
 struct DeferredCleanupItem {
     DeferredCleanupItem *next = nullptr;
     virtual ~DeferredCleanupItem() noexcept = default;
