@@ -10,7 +10,6 @@
 #include "internal.hpp"
 #include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -29,15 +28,13 @@ using namespace detail;
 // CUDA user object on an executable graph makes every launch raise a device
 // interrupt. The user objects of the definition are therefore taken off its
 // graphs while CUDA copies the definition into the exec. The exec handle
-// records the streams it is launched on, and releases a set of owners only
-// after those streams have passed the point where the set was retired.
+// records the stream of its most recent launch, and releases a set of owners
+// only after that stream has passed the point where the set was retired. CUDA
+// orders each launch of an exec behind its previous launches, so every launch
+// has finished by then.
 // ============================================================================
 
 namespace {
-
-// Past this many launch streams, a launch on a new stream first forgets the
-// streams that are idle.
-constexpr std::size_t kLaunchStreamPruneThreshold = 8;
 
 // The owners one executable graph holds: the resource owners of the definition
 // it was instantiated or updated from, then the owners appended by individual
@@ -55,12 +52,13 @@ struct GraphExecBox {
     CUgraphExec resource = nullptr;
     std::unique_ptr<ExecOwners> owners;
 
-    // Streams with launches that may still use `owners`. Launching is not a
-    // mutation of the graph for its callers, so this bookkeeping is guarded.
-    // Never call the driver or release a handle while holding the mutex.
+    // The stream of the most recent launch that may use `owners`; empty before
+    // the first one. Launching is not a mutation of the graph for its callers,
+    // so the record is guarded. The mutex is held across cuGraphLaunch, which
+    // keeps the record in the order in which CUDA runs the launches. Never
+    // acquire the GIL or release a handle while holding it.
     std::mutex launch_mutex;
-    std::vector<DeallocationStream> launch_streams;
-    std::uint64_t launch_epoch = 0;  // Bumped by every tracked launch.
+    DeallocationStream last_launch;
 
     ~GraphExecBox() noexcept;
 };
@@ -122,10 +120,9 @@ report_stream_call(const char *call, CUstream stream, CUresult status, const cha
     report_cuda_error(operation, status, detail);
 }
 
-// Find out whether the launches on one stream have finished. With `retired`,
-// arrange for the stream to report when they have, and report every failure.
-// Without it, only say whether the stream is idle. The caller must have
-// released the GIL.
+// Find out whether the launches on a stream have finished, and otherwise
+// arrange for the stream to report when they have. Reports every failure. The
+// caller must have released the GIL.
 StreamWork
 settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
 {
@@ -142,14 +139,12 @@ settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
     int changed = 0;
     CUresult status = enter_context(h_context, &previous, &changed);
     if (status != CUDA_SUCCESS) {
-        if (retired) {
-            report_stream_call(
-                "cuStreamQuery",
-                stream,
-                status,
-                "skipped (context activation failed); the resources retained by the executable graph were not released"
-            );
-        }
+        report_stream_call(
+            "cuStreamQuery",
+            stream,
+            status,
+            "skipped (context activation failed); the resources retained by the executable graph were not released"
+        );
         return StreamWork::Unknown;
     }
 
@@ -159,12 +154,10 @@ settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
     if (other_thread) {
         // The per-thread default stream of another thread has no name here.
         // Waiting for its context covers it.
-        if (retired) {
-            call = "cuCtxSynchronize";
-            status = in_relaxed_capture_mode([]() noexcept { return DRIVER_FN(cuCtxSynchronize)(); });
-            if (status == CUDA_SUCCESS) {
-                work = StreamWork::Done;
-            }
+        call = "cuCtxSynchronize";
+        status = in_relaxed_capture_mode([]() noexcept { return DRIVER_FN(cuCtxSynchronize)(); });
+        if (status == CUDA_SUCCESS) {
+            work = StreamWork::Done;
         }
     }
     else if (sync_would_disturb_capture(stream)) {
@@ -178,23 +171,20 @@ settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
             work = StreamWork::Done;
         }
         else if (status == CUDA_ERROR_NOT_READY) {
-            status = CUDA_SUCCESS;
-            if (retired) {
-                retired->pending.fetch_add(1, std::memory_order_relaxed);
-                if (DRIVER_CALL(cuLaunchHostFunc, stream, &retired_owners_stream_done, retired) == CUDA_SUCCESS) {
-                    work = StreamWork::Deferred;
-                }
-                else {
-                    // The stream takes no callback (under MPS, for example):
-                    // wait for it.
-                    retired->pending.fetch_sub(1, std::memory_order_relaxed);
-                    call = "cuStreamSynchronize";
-                    status = in_relaxed_capture_mode([stream]() noexcept {
-                        return DRIVER_CALL(cuStreamSynchronize, stream);
-                    });
-                    if (status == CUDA_SUCCESS) {
-                        work = StreamWork::Done;
-                    }
+            retired->pending.fetch_add(1, std::memory_order_relaxed);
+            status = DRIVER_CALL(cuLaunchHostFunc, stream, &retired_owners_stream_done, retired);
+            if (status == CUDA_SUCCESS) {
+                work = StreamWork::Deferred;
+            }
+            else {
+                // The stream takes no callback (under MPS, for example): wait
+                // for it.
+                retired->pending.fetch_sub(1, std::memory_order_relaxed);
+                call = "cuStreamSynchronize";
+                status =
+                    in_relaxed_capture_mode([stream]() noexcept { return DRIVER_CALL(cuStreamSynchronize, stream); });
+                if (status == CUDA_SUCCESS) {
+                    work = StreamWork::Done;
                 }
             }
         }
@@ -206,32 +196,31 @@ settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
         // exception to attach to; drop it.
         clear_last_error_detail();
     }
-    if (retired) {
-        if (status != CUDA_SUCCESS) {
-            report_stream_call(call, stream, status, kept);
-        }
-        if (restore != CUDA_SUCCESS) {
-            report_stream_call(call, stream, restore, "failed while restoring the caller's context");
-        }
-        if (capturing) {
-            report_message(
-                "an executable graph was closed or updated while a stream it was launched on "
-                "is capturing, or is the legacy stream while another stream in its context is "
-                "capturing; the resources retained by the executable graph were not released"
-            );
-        }
+    if (status != CUDA_SUCCESS) {
+        report_stream_call(call, stream, status, kept);
+    }
+    if (restore != CUDA_SUCCESS) {
+        report_stream_call(call, stream, restore, "failed while restoring the caller's context");
+    }
+    if (capturing) {
+        report_message(
+            "an executable graph was closed or updated while the stream of its last launch "
+            "is capturing, or is the legacy stream while another stream in its context is "
+            "capturing; the resources retained by the executable graph were not released"
+        );
     }
     return work;
 }
 
 // Release a set of owners once the launches that may use it have finished.
-// `streams` are the streams with such launches. Never blocks on a stream that
-// accepts a callback, and never releases owners that a launch may still use:
-// when a stream cannot be asked, the set is leaked.
+// `stream` is the stream of the most recent such launch; it is empty when
+// there was none. Never blocks on a stream that accepts a callback, and never
+// releases owners that a launch may still use: when the stream cannot be
+// asked, the set is leaked.
 void
-retire_owners(std::unique_ptr<ExecOwners> owners, const std::vector<DeallocationStream> &streams) noexcept
+retire_owners(std::unique_ptr<ExecOwners> owners, const DeallocationStream &stream) noexcept
 {
-    if (!owners || owners->owners.empty() || streams.empty()) {
+    if (!owners || owners->owners.empty() || !stream.h_stream) {
         return;  // Nothing to keep alive, or no launch to wait for.
     }
     ExecOwners *retired = owners.release();
@@ -239,20 +228,16 @@ retire_owners(std::unique_ptr<ExecOwners> owners, const std::vector<Deallocation
         return;  // No callback can be served during shutdown: leak the set.
     }
 
-    bool unknown = false;
+    StreamWork work;
     {
         GILReleaseGuard gil;
-        for (const DeallocationStream &ds : streams) {
-            if (settle_launch_stream(ds, retired) == StreamWork::Unknown) {
-                unknown = true;
-            }
-        }
+        work = settle_launch_stream(stream, retired);
     }
-    if (unknown) {
+    if (work == StreamWork::Unknown) {
         return;  // The count held here is never dropped, so the set leaks.
     }
     if (retired->pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete retired;  // Every stream was idle: release on this thread.
+        delete retired;  // The stream was idle: release on this thread.
     }
 }
 
@@ -262,7 +247,7 @@ GraphExecBox::~GraphExecBox() noexcept
         GILReleaseGuard gil;
         pw_cuGraphExecDestroy(resource);
     }
-    retire_owners(std::move(owners), launch_streams);
+    retire_owners(std::move(owners), last_launch);
     retry_deferred_cleanup();
 }
 
@@ -419,11 +404,10 @@ graph_exec_update(const GraphExecHandle &h_exec, const GraphHandle &h_source, CU
     std::vector<GraphUserObjectRef> user_objects;
     graph_collect_attachments(h_source, user_objects, fresh->owners);
     DetachedUserObjects detached(std::move(user_objects));
-    box->owners->owners.reserve(box->owners->owners.size() + fresh->owners.size());
-    std::vector<DeallocationStream> streams;
+    DeallocationStream last_launch;
     {
         std::scoped_lock lock(box->launch_mutex);
-        streams = box->launch_streams;
+        last_launch = box->last_launch;
     }
 
     CUresult status;
@@ -436,23 +420,20 @@ graph_exec_update(const GraphExecHandle &h_exec, const GraphHandle &h_source, CU
         detached.reattach();
     }
     if (status != CUDA_SUCCESS) {
-        // CUDA may have applied a part of the update: keep the owners of both
-        // definitions.
-        for (OpaqueHandle &owner : fresh->owners) {
-            box->owners->owners.emplace_back(std::move(owner));
-        }
+        // As with the CUDA user objects this replaces, a rejected update
+        // adopts nothing: the exec keeps its owners and `fresh` is dropped.
         return status;
     }
 
     // Future launches use the new owners. Launches in flight may still use
     // the previous ones.
     std::unique_ptr<ExecOwners> previous = std::exchange(box->owners, std::move(fresh));
-    retire_owners(std::move(previous), streams);
+    retire_owners(std::move(previous), last_launch);
     return CUDA_SUCCESS;
 }
 
 CUresult
-graph_exec_track_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream)
+graph_exec_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream)
 {
     if (!h_exec || !h_stream) {
         return CUDA_ERROR_INVALID_VALUE;
@@ -461,16 +442,15 @@ graph_exec_track_launch(const GraphExecHandle &h_exec, const StreamHandle &h_str
     if (!box->resource) {
         return CUDA_ERROR_INVALID_VALUE;
     }
-    if (box->owners->owners.empty()) {
-        return CUDA_SUCCESS;  // The launch uses no resource that this exec owns.
-    }
+    CUstream stream = as_cu(h_stream);
+    // A launch needs a record only when it uses a resource that this exec owns.
+    const bool record = !box->owners->owners.empty();
 
     // A default-stream token names a stream only together with the current
     // context, and the per-thread token also with the calling thread.
-    CUstream stream = as_cu(h_stream);
     const bool is_token = is_default_stream_token(stream);
     CUcontext current = nullptr;
-    if (is_token) {
+    if (record && is_token) {
         const CUresult status = DRIVER_CALL(cuCtxGetCurrent, &current);
         if (status != CUDA_SUCCESS) {
             return status;
@@ -482,76 +462,37 @@ graph_exec_track_launch(const GraphExecHandle &h_exec, const StreamHandle &h_str
     const std::thread::id tid = stream == CU_STREAM_PER_THREAD ? std::this_thread::get_id() : std::thread::id{};
     // A stream is identified by its CUstream, not by its handle: each launch on
     // a stream that another library owns arrives with a new handle.
-    const auto same_stream = [&](const DeallocationStream &ds) noexcept {
-        if (as_cu(ds.h_stream) != stream) {
+    const auto is_recorded = [&](const DeallocationStream &last) noexcept {
+        if (!last.h_stream || as_cu(last.h_stream) != stream) {
             return false;
         }
-        return !is_token || (as_cu(get_stream_context(ds.h_stream)) == current && ds.ptds_tid == tid);
+        return !is_token || (as_cu(get_stream_context(last.h_stream)) == current && last.ptds_tid == tid);
     };
 
-    {
-        std::scoped_lock lock(box->launch_mutex);
-        for (auto it = box->launch_streams.rbegin(); it != box->launch_streams.rend(); ++it) {
-            if (same_stream(*it)) {
-                ++box->launch_epoch;
-                return CUDA_SUCCESS;
+    ensure_fn_table(FnTable::driver);  // the launch below runs under a lock
+    DeallocationStream replacement;    // built outside the lock, only when needed
+    bool have_replacement = false;
+    DeallocationStream replaced;  // released after the lock
+    for (;;) {
+        {
+            GILReleaseGuard gil;
+            std::scoped_lock lock(box->launch_mutex);
+            const bool recorded = !record || is_recorded(box->last_launch);
+            if (recorded || have_replacement) {
+                if (!recorded) {
+                    replaced = std::exchange(box->last_launch, std::move(replacement));
+                }
+                // The record precedes the launch, so that the owners outlive it
+                // and nothing can fail once it has started.
+                return p_cuGraphLaunch(box->resource, stream);  // raw: under launch_mutex
             }
         }
-    }
-
-    // A stream this exec was not launched on before.
-    DeallocationStream added;
-    if (!make_deallocation_stream(h_stream, added)) {
-        const CUresult status = get_last_error();
-        return status != CUDA_SUCCESS ? status : CUDA_ERROR_INVALID_CONTEXT;
-    }
-    std::vector<DeallocationStream> candidates;
-    std::uint64_t epoch = 0;
-    {
-        std::scoped_lock lock(box->launch_mutex);
-        if (box->launch_streams.size() < kLaunchStreamPruneThreshold) {
-            box->launch_streams.push_back(std::move(added));
-            ++box->launch_epoch;
-            return CUDA_SUCCESS;
+        if (!make_deallocation_stream(h_stream, replacement)) {
+            const CUresult status = get_last_error();
+            return status != CUDA_SUCCESS ? status : CUDA_ERROR_INVALID_CONTEXT;
         }
-        candidates = box->launch_streams;
-        epoch = box->launch_epoch;
+        have_replacement = true;
     }
-
-    // Forget the streams whose launches have all finished, so that an exec
-    // launched on many short-lived streams does not keep them all.
-    std::vector<bool> idle(candidates.size());
-    {
-        GILReleaseGuard gil;
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            idle[i] = settle_launch_stream(candidates[i], nullptr) == StreamWork::Done;
-        }
-    }
-    std::vector<DeallocationStream> dropped;  // Released after the lock.
-    dropped.reserve(candidates.size());
-    {
-        std::scoped_lock lock(box->launch_mutex);
-        // A launch tracked meanwhile may have made an idle stream busy again:
-        // then keep every stream this time.
-        if (box->launch_epoch == epoch) {
-            std::size_t kept = 0;
-            for (std::size_t i = 0; i < box->launch_streams.size(); ++i) {
-                if (idle[i]) {
-                    dropped.emplace_back(std::move(box->launch_streams[i]));
-                }
-                else {
-                    if (kept != i) {
-                        box->launch_streams[kept] = std::move(box->launch_streams[i]);
-                    }
-                    ++kept;
-                }
-            }
-            box->launch_streams.resize(kept);
-        }
-        box->launch_streams.push_back(std::move(added));
-        ++box->launch_epoch;
-    }
-    return CUDA_SUCCESS;
 }
 
 CUresult

@@ -473,8 +473,7 @@ void invalidate_root_graph_state(const GraphHandle &h_root) noexcept;
 // receives none of its CUDA user objects: an executable graph with a user
 // object raises a device interrupt at every launch. When the last reference
 // is released, cuGraphExecDestroy is called automatically, and the owners are
-// released once the launches recorded by graph_exec_track_launch have
-// finished.
+// released once the launches made through graph_exec_launch have finished.
 // Returns empty handle on error (caller must check). The caller reads
 // params->result_out for the specific instantiation failure and
 // get_last_error() for a driver status.
@@ -487,10 +486,11 @@ CUresult graph_exec_update(
     const GraphExecHandle &h_exec, const GraphHandle &h_source, CUgraphExecUpdateResultInfo *result_info
 );
 
-// Record a launch of h_exec on h_stream, before the cuGraphLaunch call. The
-// owners of h_exec then outlive that launch: they are released only after the
-// stream has passed the point where the exec was destroyed or updated.
-CUresult graph_exec_track_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream);
+// Launch h_exec on h_stream by calling cuGraphLaunch, and record the stream
+// first. The owners of h_exec then outlive the launch: they are released only
+// after the stream of the most recent launch has passed the point where the
+// exec was destroyed or updated.
+CUresult graph_exec_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream);
 
 // Append owners before an executable-node mutation. The owner set only grows:
 // cuda.core cannot map an executable node back to the owners it replaces, so

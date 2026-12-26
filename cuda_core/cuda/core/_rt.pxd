@@ -382,7 +382,7 @@ cdef cydriver.CUresult graph_exec_update(
     const GraphExecHandle& h_exec,
     const GraphHandle& h_source,
     cydriver.CUgraphExecUpdateResultInfo* result_info) except+
-cdef cydriver.CUresult graph_exec_track_launch(
+cdef cydriver.CUresult graph_exec_launch(
     const GraphExecHandle& h_exec, const StreamHandle& h_stream) except+
 cdef cydriver.CUresult graph_prepare_exec_attachment(
     const GraphExecHandle& h_exec,
