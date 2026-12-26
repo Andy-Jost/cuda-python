@@ -54,7 +54,8 @@ class _UpdatedGraph:
     """
 
     def __init__(self):
-        self.kernel = compile_common_kernels().get_kernel("add_one")
+        self.module = compile_common_kernels()
+        self.kernel = self.module.get_kernel("add_one")
         self.config = LaunchConfig(grid=1, block=1)
         self.memory_resource = LegacyPinnedMemoryResource()
         size = ctypes.sizeof(ctypes.c_int)
@@ -156,31 +157,23 @@ def test_closing_executable_while_its_launch_stream_captures(init_cuda):
     """
     _require_node_updates()
     case = _UpdatedGraph()
-    empty_kernel = compile_common_kernels().get_kernel("empty_kernel")
+    empty_kernel = case.module.get_kernel("empty_kernel")
+    config = LaunchConfig(grid=1, block=1)
     stream = init_cuda.create_stream()
+    # Launch the kernel once before the hold: the first launch loads its code
+    # on the device, and that waits for the work in progress.
+    launch(stream, config, empty_kernel)
+    stream.sync()
     latch = LatchKernel(init_cuda)
     try:
-        t = [time.perf_counter()]
-
-        def mark(label):
-            t.append(time.perf_counter())
-            print(f"DIAG {label}: {1e3 * (t[-1] - t[-2]):.2f} ms", flush=True)
-
         with hold_stream(latch, stream):
-            mark("hold entered")
             case.graph.launch(stream)
-            mark("graph.launch")
             builder = stream.create_graph_builder().begin_building()
-            mark("begin_building")
             with pytest.warns(CUDAWarning, match="capturing"):
                 case.graph.close()
-                mark("graph.close")
-            mark("warns exit")
-            launch(builder, LaunchConfig(grid=1, block=1), empty_kernel)
-            mark("launch into builder")
+            launch(builder, config, empty_kernel)
             # Raises if the close above invalidated the capture.
             builder.end_building()
-            mark("end_building")
         captured = builder.complete()
         captured.launch(stream)
         stream.sync()
