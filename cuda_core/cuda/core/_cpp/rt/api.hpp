@@ -86,8 +86,9 @@ StreamHandle create_stream_handle(const ContextHandle &h_ctx, unsigned int flags
 // a new, unregistered handle that keeps neither the stream nor its context alive.
 StreamHandle create_stream_handle_ref(CUstream stream);
 
-// Initialize the process-lifetime CUDA user-object cleanup queue. Called once
-// from module initialization while Python is fully initialized.
+// Initialize the process-lifetime queue that releases owners handed over by
+// CUDA callbacks. Called once from module initialization while Python is
+// fully initialized.
 // Implemented in py_deferred_cleanup.cpp
 void initialize_deferred_cleanup();
 // Implemented in py_deferred_cleanup.cpp
@@ -408,16 +409,17 @@ GraphHandle create_child_graph_handle(CUgraph child_graph, const GraphHandle &h_
 // Graph node attachments
 //
 // Each resource-bearing node has one attachment with an immutable owner bundle,
-// retained on its CUgraph as a CUDA user object.
+// owned by the metadata of its graph and shared with every clone and
+// executable graph made from it (GRAPH_ATTACHMENTS.md).
 //
 // Attachment mutations use prepare -> CUDA mutation -> commit. Preparation
-// graph-retains a replacement and preallocates its map entry when needed; an
-// empty replacement stages removal. Dropping an uncommitted PreparedAttachment
-// rolls back any staged retain. Commit updates metadata before releasing the
-// previous graph reference.
+// allocates a replacement and its metadata entries when needed; an empty
+// replacement stages removal. Dropping an uncommitted PreparedAttachment
+// drops the replacement. Commit updates metadata before releasing the
+// previous attachment.
 // graph_get_attachment lets callers carry unchanged owners into partial
-// updates. The clone and invalidation helpers synchronize non-owning metadata
-// after CUDA copies or destroys graph state.
+// updates. The clone and invalidation helpers keep the metadata in step with
+// the graph state that CUDA copies or destroys.
 // ============================================================================
 
 // Build an OpaqueHandle from a malloc'd buffer: std::free on release.
@@ -427,8 +429,8 @@ OpaqueHandle make_opaque_malloc(void *buf);
 // either owner; a missing attachment produces empty handles.
 CUresult graph_get_attachment(const GraphHandle &h_graph, CUgraphNode node, OpaqueHandle *owner0, OpaqueHandle *owner1);
 
-// Create and graph-retain a replacement attachment before a CUDA mutation.
-// Destruction rolls the prepared attachment back unless it is committed.
+// Create a replacement attachment before a CUDA mutation. Destruction drops
+// the prepared attachment unless it is committed.
 CUresult graph_prepare_attachment(
     const GraphHandle &h_graph, OpaqueHandle owner0, OpaqueHandle owner1, PreparedAttachment *out_prepared
 );
@@ -438,7 +440,13 @@ CUresult graph_prepare_attachment(
 CUresult graph_commit_attachment(PreparedAttachment &prepared, CUgraphNode node);
 
 // Copy attachment metadata from a source graph hierarchy into its CUDA clone.
+// The clone shares ownership of the source's attachments.
 CUresult graph_clone_attachments(const GraphHandle &h_clone, const GraphHandle &h_source);
+
+// One owner that shares every attachment in the hierarchy of h_graph, or an
+// empty handle when there is none. An executable child-graph node that CUDA
+// updates from h_graph needs it: CUDA copies the nodes, not their owners.
+OpaqueHandle graph_owner_snapshot(const GraphHandle &h_graph);
 
 // Stage a complete metadata replacement before CUDA replaces an embedded
 // graph. Dropping the prepared state leaves the current hierarchy unchanged.
@@ -468,26 +476,31 @@ void invalidate_root_graph_state(const GraphHandle &h_root) noexcept;
 // ============================================================================
 
 // Create an owning exec handle by calling cuGraphInstantiateWithParams.
-// A fresh attachment accumulator is retained on h_source first, because CUDA
-// propagates user object references only at instantiation; an exec cannot
-// receive them afterwards. The exec is the sole owner once this returns.
-// When the last reference is released, cuGraphExecDestroy is called
-// automatically.
+// The exec shares the attachments of the hierarchy of h_source. When the last
+// reference is released, cuGraphExecDestroy is called automatically, and the
+// owners are released once the launches recorded by graph_exec_track_launch
+// have finished.
 // Returns empty handle on error (caller must check). The caller reads
 // params->result_out for the specific instantiation failure and
 // get_last_error() for a driver status.
 GraphExecHandle create_graph_exec_handle(const GraphHandle &h_source, CUDA_GRAPH_INSTANTIATE_PARAMS *params);
 
-// Update h_exec in place by calling cuGraphExecUpdate, and publish a fresh
-// accumulator when CUDA accepts the update. Writes result_info for the caller.
+// Update h_exec in place by calling cuGraphExecUpdate. When CUDA accepts the
+// update, the exec takes the attachments of h_source and retires its previous
+// owners. Writes result_info for the caller.
 CUresult graph_exec_update(
     const GraphExecHandle &h_exec, const GraphHandle &h_source, CUgraphExecUpdateResultInfo *result_info
 );
 
-// Append owners before an executable-node mutation. The accumulator grows
-// because CUDA cannot attach user objects to an exec after instantiation, so
-// old owners stay reachable. Dropping the transaction restores the accumulator
-// to its original size.
+// Record a launch of h_exec on h_stream, before the cuGraphLaunch call. The
+// owners of h_exec then outlive that launch: they are released only after the
+// stream has passed the point where the exec was destroyed or updated.
+CUresult graph_exec_track_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream);
+
+// Append owners before an executable-node mutation. The owner set only grows:
+// cuda.core cannot map an executable node back to the owners it replaces, so
+// old owners stay reachable. Dropping the transaction restores the set to its
+// original size.
 CUresult graph_prepare_exec_attachment(
     const GraphExecHandle &h_exec, OpaqueHandle owner0, OpaqueHandle owner1, PreparedExecAttachment *out_prepared
 );

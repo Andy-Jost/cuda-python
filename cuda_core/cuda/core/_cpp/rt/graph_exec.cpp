@@ -4,11 +4,16 @@
 
 #include "py.hpp"
 #include "api.hpp"
+#include "context_scope.hpp"
 #include "driver_api.hpp"
 #include "error.hpp"
 #include "internal.hpp"
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -18,30 +23,45 @@ using namespace detail;
 
 // ============================================================================
 // Graph Exec Handles
+//
+// An executable graph owns the resources its nodes refer to (see
+// GRAPH_ATTACHMENTS.md). CUDA is not asked to retain them: a CUDA user object
+// on an executable graph makes every launch raise a device interrupt. The exec
+// handle records the streams it is launched on instead, and releases a set of
+// owners only after those streams have passed the point where the set was
+// retired.
 // ============================================================================
 
 namespace {
 
-// Append-only owners introduced by individual executable-node updates. CUDA
-// owns this payload through a user object propagated into the CUgraphExec.
-struct ExecAttachments : DeferredCleanupItem {
-    CUuserObject object = nullptr;
+// Past this many launch streams, a launch on a new stream first forgets the
+// streams that are idle.
+constexpr std::size_t kLaunchStreamPruneThreshold = 8;
+
+// The owners one executable graph holds: the attachments of the definition it
+// was instantiated or updated from, then the owners appended by individual
+// executable-node updates. Inheriting DeferredCleanupItem lets a stream
+// callback hand a retired set to the main thread without destroying owners on
+// the callback thread.
+struct ExecOwners : DeferredCleanupItem {
     std::vector<OpaqueHandle> owners;
+    // Used once the set is retired: one count for retire_owners() and one for
+    // each stream callback that has not run yet.
+    std::atomic<std::size_t> pending{1};
 };
 
 struct GraphExecBox {
     CUgraphExec resource = nullptr;
-    ExecAttachments *attachments = nullptr;  // Non-owning.
+    std::unique_ptr<ExecOwners> owners;
 
-    ~GraphExecBox() noexcept
-    {
-        if (resource) {
-            GILReleaseGuard gil;
-            pw_cuGraphExecDestroy(resource);
-        }
-        // The accumulator fields may be dangling after exec destruction.
-        retry_deferred_cleanup();
-    }
+    // Streams with launches that may still use `owners`. Launching is not a
+    // mutation of the graph for its callers, so this bookkeeping is guarded.
+    // Never call the driver or release a handle while holding the mutex.
+    std::mutex launch_mutex;
+    std::vector<DeallocationStream> launch_streams;
+    std::uint64_t launch_epoch = 0;  // Bumped by every tracked launch.
+
+    ~GraphExecBox() noexcept;
 };
 
 GraphExecBox *
@@ -50,106 +70,222 @@ get_exec_box(const GraphExecHandle &h) noexcept
     return const_cast<GraphExecBox *>(reinterpret_cast<const GraphExecBox *>(h.get()));
 }
 
-GraphExecHandle
-make_graph_exec_handle(CUgraphExec graph_exec, ExecAttachments *attachments)
+bool
+is_default_stream_token(CUstream stream) noexcept
 {
-    struct RawGraphExecGuard {
-        CUgraphExec resource;
-
-        ~RawGraphExecGuard() noexcept
-        {
-            if (resource) {
-                GILReleaseGuard gil;
-                pw_cuGraphExecDestroy(resource);
-            }
-            retry_deferred_cleanup();
-        }
-    } guard{graph_exec};
-
-    auto box = std::make_shared<GraphExecBox>();
-    box->resource = graph_exec;
-    box->attachments = attachments;
-    guard.resource = nullptr;
-    return GraphExecHandle(box, &box->resource);
+    return stream == nullptr || stream == CU_STREAM_LEGACY || stream == CU_STREAM_PER_THREAD;
 }
 
-// Holds a fresh accumulator retained on the source graph across a CUDA call
-// that propagates user objects into an exec. Releasing drops the source's
-// reference: after successful propagation the exec keeps the accumulator
-// alive, and otherwise this drops its last reference.
-struct ExecAttachmentStaging {
-    GraphHandle h_source;
-    ExecAttachments *accumulator = nullptr;
-
-    ~ExecAttachmentStaging() noexcept
-    {
-        report_cuda_error("cuGraphReleaseUserObject", release(), "failed while dropping a staged graph attachment");
+// Run a driver call with the calling thread in relaxed capture mode. The
+// stream queries and waits below are calls the driver treats as unsafe while a
+// capture is active: in the thread's default (global) mode they invalidate
+// captures on unrelated streams (see sync_recorded_stream in
+// virtual_memory.cpp).
+template <typename Fn>
+CUresult
+in_relaxed_capture_mode(Fn &&call) noexcept
+{
+    CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+    const CUresult swapped = DRIVER_CALL(cuThreadExchangeStreamCaptureMode, &mode);  // `mode` holds the previous mode
+    const CUresult status = call();
+    if (swapped == CUDA_SUCCESS) {
+        DRIVER_CALL(cuThreadExchangeStreamCaptureMode, &mode);  // restore the previous mode
     }
+    return status;
+}
 
-    CUresult
-    release() noexcept
-    {
-        if (!h_source || !accumulator) {
-            return CUDA_SUCCESS;
-        }
-        CUuserObject object = accumulator->object;
-        const GraphHandle source = std::move(h_source);
-        accumulator = nullptr;
-        GILReleaseGuard gil;
-        return DRIVER_CALL(cuGraphReleaseUserObject, *source, object, 1);
+// Runs on a CUDA callback thread when a launch stream has passed the point
+// where a set of owners was retired. Owners may run Python finalizers or CUDA
+// calls, so the last callback only hands the set to the main thread.
+void
+retired_owners_stream_done(void *p) noexcept
+{
+    auto *retired = static_cast<ExecOwners *>(p);
+    if (retired->pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        enqueue_cleanup(static_cast<DeferredCleanupItem *>(retired));
     }
+}
+
+// What one launch stream still owes a set of owners.
+enum class StreamWork {
+    Done,      // Every launch on the stream has finished.
+    Deferred,  // A stream callback reports when they have.
+    Unknown,   // It cannot be determined; the owners must stay alive.
 };
 
-// Create an accumulator and retain it on h_source, so that a following
-// instantiation or whole-graph update propagates a reference into the exec.
-CUresult
-stage_exec_attachments(const GraphHandle &h_source, ExecAttachmentStaging *out_staging)
+void
+report_stream_call(const char *call, CUstream stream, CUresult status, const char *detail) noexcept
 {
-    ensure_deferred_cleanup_ready();
-    auto *accumulator = new ExecAttachments;
+    char operation[kOperationNameSize];
+    format_operation(operation, sizeof(operation), call, handle_bits(stream));
+    report_cuda_error(operation, status, detail);
+}
 
-    CUuserObject object = nullptr;
-    CUresult status;
-    {
-        GILReleaseGuard gil;
-        status = DRIVER_CALL(
-            cuUserObjectCreate,
-            &object,
-            static_cast<DeferredCleanupItem *>(accumulator),
-            reinterpret_cast<CUhostFn>(enqueue_cleanup),
-            1,
-            CU_USER_OBJECT_NO_DESTRUCTOR_SYNC
-        );
-        if (status != CUDA_SUCCESS) {
-            delete accumulator;
-            return status;
+// Find out whether the launches on one stream have finished. With `retired`,
+// arrange for the stream to report when they have, and report every failure.
+// Without it, only say whether the stream is idle. The caller must have
+// released the GIL.
+StreamWork
+settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
+{
+    static const char *const kept = "failed; the resources retained by the executable graph were not released";
+    CUstream stream = as_cu(ds.h_stream);
+    const bool other_thread = ds.ptds_tid != std::thread::id{} && ds.ptds_tid != std::this_thread::get_id();
+
+    // A default-stream token resolves in the context recorded at the launch.
+    ContextHandle h_context;
+    if (is_default_stream_token(stream)) {
+        h_context = get_stream_context(ds.h_stream);
+    }
+    CUcontext previous = nullptr;
+    int changed = 0;
+    CUresult status = enter_context(h_context, &previous, &changed);
+    if (status != CUDA_SUCCESS) {
+        if (retired) {
+            report_stream_call(
+                "cuStreamQuery",
+                stream,
+                status,
+                "skipped (context activation failed); the resources retained by the executable graph were not released"
+            );
         }
-        accumulator->object = object;
-        status = DRIVER_CALL(cuGraphRetainUserObject, *h_source, object, 1, CU_GRAPH_USER_OBJECT_MOVE);
-        if (status != CUDA_SUCCESS) {
-            // Dropping the last reference retires the accumulator.
-            pw_cuUserObjectRelease(object, 1);
-            return status;
+        return StreamWork::Unknown;
+    }
+
+    StreamWork work = StreamWork::Unknown;
+    const char *call = "cuStreamQuery";
+    bool capturing = false;
+    if (other_thread) {
+        // The per-thread default stream of another thread has no name here.
+        // Waiting for its context covers it.
+        if (retired) {
+            call = "cuCtxSynchronize";
+            status = in_relaxed_capture_mode([]() noexcept { return DRIVER_FN(cuCtxSynchronize)(); });
+            if (status == CUDA_SUCCESS) {
+                work = StreamWork::Done;
+            }
+        }
+    }
+    else if (sync_would_disturb_capture(stream)) {
+        // A query or a wait would invalidate the capture, and a stream
+        // callback would become a node of the captured graph.
+        capturing = true;
+    }
+    else {
+        status = in_relaxed_capture_mode([stream]() noexcept { return DRIVER_CALL(cuStreamQuery, stream); });
+        if (status == CUDA_SUCCESS) {
+            work = StreamWork::Done;
+        }
+        else if (status == CUDA_ERROR_NOT_READY) {
+            status = CUDA_SUCCESS;
+            if (retired) {
+                retired->pending.fetch_add(1, std::memory_order_relaxed);
+                if (DRIVER_CALL(cuLaunchHostFunc, stream, &retired_owners_stream_done, retired) == CUDA_SUCCESS) {
+                    work = StreamWork::Deferred;
+                }
+                else {
+                    // The stream takes no callback (under MPS, for example):
+                    // wait for it.
+                    retired->pending.fetch_sub(1, std::memory_order_relaxed);
+                    call = "cuStreamSynchronize";
+                    status = in_relaxed_capture_mode([stream]() noexcept {
+                        return DRIVER_CALL(cuStreamSynchronize, stream);
+                    });
+                    if (status == CUDA_SUCCESS) {
+                        work = StreamWork::Done;
+                    }
+                }
+            }
         }
     }
 
-    out_staging->h_source = h_source;
-    out_staging->accumulator = accumulator;
-    return CUDA_SUCCESS;
+    const CUresult restore = exit_context(previous, changed, CUDA_SUCCESS);
+    if (restore != CUDA_SUCCESS) {
+        // Nothing is raised here, so the detail exit_context recorded has no
+        // exception to attach to; drop it.
+        clear_last_error_detail();
+    }
+    if (retired) {
+        if (status != CUDA_SUCCESS) {
+            report_stream_call(call, stream, status, kept);
+        }
+        if (restore != CUDA_SUCCESS) {
+            report_stream_call(call, stream, restore, "failed while restoring the caller's context");
+        }
+        if (capturing) {
+            report_message(
+                "an executable graph was closed or updated while a stream it was launched on "
+                "is capturing, or is the legacy stream while another stream in its context is "
+                "capturing; the resources retained by the executable graph were not released"
+            );
+        }
+    }
+    return work;
+}
+
+// Release a set of owners once the launches that may use it have finished.
+// `streams` are the streams with such launches. Never blocks on a stream that
+// accepts a callback, and never releases owners that a launch may still use:
+// when a stream cannot be asked, the set is leaked.
+void
+retire_owners(std::unique_ptr<ExecOwners> owners, const std::vector<DeallocationStream> &streams) noexcept
+{
+    if (!owners || owners->owners.empty() || streams.empty()) {
+        return;  // Nothing to keep alive, or no launch to wait for.
+    }
+    ExecOwners *retired = owners.release();
+    if (!Py_IsInitialized() || py_is_finalizing()) {
+        return;  // No callback can be served during shutdown: leak the set.
+    }
+
+    bool unknown = false;
+    {
+        GILReleaseGuard gil;
+        for (const DeallocationStream &ds : streams) {
+            if (settle_launch_stream(ds, retired) == StreamWork::Unknown) {
+                unknown = true;
+            }
+        }
+    }
+    if (unknown) {
+        return;  // The count held here is never dropped, so the set leaks.
+    }
+    if (retired->pending.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete retired;  // Every stream was idle: release on this thread.
+    }
+}
+
+GraphExecBox::~GraphExecBox() noexcept
+{
+    if (resource) {
+        GILReleaseGuard gil;
+        pw_cuGraphExecDestroy(resource);
+    }
+    retire_owners(std::move(owners), launch_streams);
+    retry_deferred_cleanup();
+}
+
+// The owners of every attachment in the hierarchy of h_source, as a fresh set.
+std::unique_ptr<ExecOwners>
+snapshot_owners(const GraphHandle &h_source)
+{
+    auto owners = std::make_unique<ExecOwners>();
+    graph_collect_owners(h_source, owners->owners);
+    return owners;
 }
 
 }  // namespace
 
 // State held by PreparedExecAttachment between preparation and commit. It keeps
-// the exec alive and remembers the accumulator size before the append, so that
-// rollback can drop owners staged for a mutation that CUDA rejected.
+// the exec alive and remembers the size of the owner set before the append, so
+// that rollback can drop owners staged for a mutation that CUDA rejected.
 struct PreparedExecAttachmentState {
     GraphExecHandle h_exec;
-    ExecAttachments *attachments = nullptr;
+    ExecOwners *owners = nullptr;
     size_t original_size = 0;
 
-    PreparedExecAttachmentState(GraphExecHandle h_exec_, ExecAttachments *attachments_, size_t original_size_)
-        : h_exec(std::move(h_exec_)), attachments(attachments_), original_size(original_size_)
+    PreparedExecAttachmentState(GraphExecHandle h_exec_, ExecOwners *owners_, size_t original_size_)
+        : h_exec(std::move(h_exec_)), owners(owners_), original_size(original_size_)
     {
     }
 };
@@ -160,9 +296,9 @@ rollback_prepared_exec_attachment(PreparedExecAttachmentState *state) noexcept
     if (!state) {
         return;
     }
-    if (state->attachments) {
-        while (state->attachments->owners.size() > state->original_size) {
-            state->attachments->owners.pop_back();
+    if (state->owners) {
+        while (state->owners->owners.size() > state->original_size) {
+            state->owners->owners.pop_back();
         }
     }
     delete state;
@@ -175,10 +311,11 @@ create_graph_exec_handle(const GraphHandle &h_source, CUDA_GRAPH_INSTANTIATE_PAR
         err = CUDA_ERROR_INVALID_VALUE;
         return {};
     }
-    ExecAttachmentStaging staging;
-    if (CUDA_SUCCESS != (err = stage_exec_attachments(h_source, &staging))) {
-        return {};
-    }
+    ensure_deferred_cleanup_ready();
+    // Allocate the owner before CUDA creates the exec, so that nothing can
+    // fail between the two.
+    auto box = std::make_shared<GraphExecBox>();
+    box->owners = snapshot_owners(h_source);
 
     CUgraphExec graph_exec = nullptr;
     {
@@ -199,11 +336,8 @@ create_graph_exec_handle(const GraphHandle &h_source, CUDA_GRAPH_INSTANTIATE_PAR
         return {};
     }
 
-    GraphExecHandle h_exec = make_graph_exec_handle(graph_exec, staging.accumulator);
-    if (CUDA_SUCCESS != (err = staging.release())) {
-        return {};
-    }
-    return h_exec;
+    box->resource = graph_exec;
+    return GraphExecHandle(box, &box->resource);
 }
 
 CUresult
@@ -217,24 +351,136 @@ graph_exec_update(const GraphExecHandle &h_exec, const GraphHandle &h_source, CU
         return CUDA_ERROR_INVALID_VALUE;
     }
 
-    ExecAttachmentStaging staging;
-    CUresult status = stage_exec_attachments(h_source, &staging);
-    if (status != CUDA_SUCCESS) {
-        return status;
+    // Everything that can fail to allocate happens before CUDA changes the exec.
+    ensure_deferred_cleanup_ready();
+    std::unique_ptr<ExecOwners> fresh = snapshot_owners(h_source);
+    box->owners->owners.reserve(box->owners->owners.size() + fresh->owners.size());
+    std::vector<DeallocationStream> streams;
+    {
+        std::scoped_lock lock(box->launch_mutex);
+        streams = box->launch_streams;
     }
 
+    CUresult status;
     {
         GILReleaseGuard gil;
         status = DRIVER_CALL(cuGraphExecUpdate, box->resource, *h_source, result_info);
     }
     if (status != CUDA_SUCCESS) {
+        // CUDA may have applied a part of the update: keep the owners of both
+        // definitions.
+        for (OpaqueHandle &owner : fresh->owners) {
+            box->owners->owners.emplace_back(std::move(owner));
+        }
         return status;
     }
 
-    // CUDA may already have retired the old accumulator. Publish the new one
-    // before releasing the source graph's temporary reference.
-    box->attachments = staging.accumulator;
-    return staging.release();
+    // Future launches use the new owners. Launches in flight may still use
+    // the previous ones.
+    std::unique_ptr<ExecOwners> previous = std::exchange(box->owners, std::move(fresh));
+    retire_owners(std::move(previous), streams);
+    return CUDA_SUCCESS;
+}
+
+CUresult
+graph_exec_track_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream)
+{
+    if (!h_exec || !h_stream) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    GraphExecBox *box = get_exec_box(h_exec);
+    if (!box->resource) {
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+    if (box->owners->owners.empty()) {
+        return CUDA_SUCCESS;  // The launch uses no resource that this exec owns.
+    }
+
+    // A default-stream token names a stream only together with the current
+    // context, and the per-thread token also with the calling thread.
+    CUstream stream = as_cu(h_stream);
+    const bool is_token = is_default_stream_token(stream);
+    CUcontext current = nullptr;
+    if (is_token) {
+        const CUresult status = DRIVER_CALL(cuCtxGetCurrent, &current);
+        if (status != CUDA_SUCCESS) {
+            return status;
+        }
+        if (!current) {
+            return CUDA_ERROR_INVALID_CONTEXT;
+        }
+    }
+    const std::thread::id tid = stream == CU_STREAM_PER_THREAD ? std::this_thread::get_id() : std::thread::id{};
+    const auto same_stream = [&](const DeallocationStream &ds) noexcept {
+        if (!is_token) {
+            return ds.h_stream.get() == h_stream.get();
+        }
+        return as_cu(ds.h_stream) == stream && as_cu(get_stream_context(ds.h_stream)) == current && ds.ptds_tid == tid;
+    };
+
+    {
+        std::scoped_lock lock(box->launch_mutex);
+        for (auto it = box->launch_streams.rbegin(); it != box->launch_streams.rend(); ++it) {
+            if (same_stream(*it)) {
+                ++box->launch_epoch;
+                return CUDA_SUCCESS;
+            }
+        }
+    }
+
+    // A stream this exec was not launched on before.
+    DeallocationStream added;
+    if (!make_deallocation_stream(h_stream, added)) {
+        const CUresult status = get_last_error();
+        return status != CUDA_SUCCESS ? status : CUDA_ERROR_INVALID_CONTEXT;
+    }
+    std::vector<DeallocationStream> candidates;
+    std::uint64_t epoch = 0;
+    {
+        std::scoped_lock lock(box->launch_mutex);
+        if (box->launch_streams.size() < kLaunchStreamPruneThreshold) {
+            box->launch_streams.push_back(std::move(added));
+            ++box->launch_epoch;
+            return CUDA_SUCCESS;
+        }
+        candidates = box->launch_streams;
+        epoch = box->launch_epoch;
+    }
+
+    // Forget the streams whose launches have all finished, so that an exec
+    // launched on many short-lived streams does not keep them all.
+    std::vector<bool> idle(candidates.size());
+    {
+        GILReleaseGuard gil;
+        for (std::size_t i = 0; i < candidates.size(); ++i) {
+            idle[i] = settle_launch_stream(candidates[i], nullptr) == StreamWork::Done;
+        }
+    }
+    std::vector<DeallocationStream> dropped;  // Released after the lock.
+    dropped.reserve(candidates.size());
+    {
+        std::scoped_lock lock(box->launch_mutex);
+        // A launch tracked meanwhile may have made an idle stream busy again:
+        // then keep every stream this time.
+        if (box->launch_epoch == epoch) {
+            std::size_t kept = 0;
+            for (std::size_t i = 0; i < box->launch_streams.size(); ++i) {
+                if (idle[i]) {
+                    dropped.emplace_back(std::move(box->launch_streams[i]));
+                }
+                else {
+                    if (kept != i) {
+                        box->launch_streams[kept] = std::move(box->launch_streams[i]);
+                    }
+                    ++kept;
+                }
+            }
+            box->launch_streams.resize(kept);
+        }
+        box->launch_streams.push_back(std::move(added));
+        ++box->launch_epoch;
+    }
+    return CUDA_SUCCESS;
 }
 
 CUresult
@@ -251,25 +497,25 @@ graph_prepare_exec_attachment(
     }
 
     GraphExecBox *box = get_exec_box(h_exec);
-    if (!box->resource || !box->attachments) {
+    if (!box->resource) {
         return CUDA_ERROR_INVALID_VALUE;
     }
 
-    ExecAttachments *attachments = box->attachments;
-    const size_t original_size = attachments->owners.size();
+    ExecOwners *owners = box->owners.get();
+    const size_t original_size = owners->owners.size();
     const size_t additions =
         static_cast<size_t>(static_cast<bool>(owner0)) + static_cast<size_t>(static_cast<bool>(owner1));
     // Reserve before staging so that rollback and commit cannot allocate.
-    attachments->owners.reserve(original_size + additions);
+    owners->owners.reserve(original_size + additions);
     PreparedExecAttachment prepared(
-        new PreparedExecAttachmentState(h_exec, attachments, original_size),
+        new PreparedExecAttachmentState(h_exec, owners, original_size),
         PreparedExecAttachmentDeleter{rollback_prepared_exec_attachment}
     );
     if (owner0) {
-        attachments->owners.emplace_back(std::move(owner0));
+        owners->owners.emplace_back(std::move(owner0));
     }
     if (owner1) {
-        attachments->owners.emplace_back(std::move(owner1));
+        owners->owners.emplace_back(std::move(owner1));
     }
     *out_prepared = std::move(prepared);
     return CUDA_SUCCESS;

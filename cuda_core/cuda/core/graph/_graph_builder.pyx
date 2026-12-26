@@ -45,6 +45,7 @@ from cuda.core._rt cimport (
     get_last_error,
     graph_clone_attachments,
     graph_commit_attachment,
+    graph_exec_track_launch,
     graph_exec_update,
     graph_prepare_attachment,
     invalidate_child_graph_state,
@@ -1380,6 +1381,9 @@ cdef class Graph:
         cdef Stream s = Stream_accept(stream)
         cdef cydriver.CUgraphExec c_exec = as_cu(self._h_graph_exec)
         cdef cydriver.CUstream c_stream = as_cu(s._h_stream)
+        # Record the stream first: the resources this graph retains must
+        # outlive the launch, and nothing may fail after it starts.
+        HANDLE_RETURN(graph_exec_track_launch(self._h_graph_exec, s._h_stream))
         with nogil:
             HANDLE_RETURN(cydriver.cuGraphLaunch(c_exec, c_stream))
 

@@ -54,6 +54,7 @@ from cuda.core._rt cimport (
     graph_commit_exec_attachment,
     graph_get_attachment,
     graph_node_get_graph,
+    graph_owner_snapshot,
     graph_prepare_attachment,
     graph_prepare_child_graph_update,
     graph_prepare_exec_attachment,
@@ -1648,8 +1649,11 @@ cdef class ExecutableChildGraphNode(ExecutableGraphNode):
         c_memset(&params, 0, sizeof(params))
         params.type = cydriver.CU_GRAPH_NODE_TYPE_GRAPH
         params.graph.graph = as_cu(child._h_graph)
+        # CUDA copies the child's nodes into the executable graph, which must
+        # then keep the resources those nodes refer to.
         _set_executable_node_params(
-            self._h_graph_exec, self._h_node, &params)
+            self._h_graph_exec, self._h_node, &params,
+            graph_owner_snapshot(child._h_graph))
 
 
 cdef class ExecutableEventRecordNode(ExecutableGraphNode):

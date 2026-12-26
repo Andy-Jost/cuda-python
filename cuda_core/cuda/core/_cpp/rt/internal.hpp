@@ -18,6 +18,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace cuda_core::rt::detail {
 
@@ -65,6 +66,16 @@ ContextHandle deallocation_context(const DeallocationStream &stream) noexcept;
 // Implemented in stream.cpp. Not noexcept: assigning a context to a
 // default-stream token allocates. May throw std::bad_alloc.
 bool make_deallocation_stream(const StreamHandle &h, DeallocationStream &out);
+
+// Implemented in virtual_memory.cpp. True when a query of `stream`, or a wait
+// for it, would disturb a graph capture: the stream is capturing, or it is the
+// legacy stream while a blocking stream in its context is capturing.
+bool sync_would_disturb_capture(CUstream stream) noexcept;
+
+// Implemented in graph.cpp. Append one reference to every attachment in the
+// hierarchy of h_graph: the owners an executable graph instantiated from it
+// must keep alive.
+void graph_collect_owners(const GraphHandle &h_graph, std::vector<OpaqueHandle> &owners);
 
 // Implemented in virtual_memory.cpp. Synchronize the stream a VMM buffer
 // recorded before its mappings are released. Skips the sync, with a report
@@ -152,13 +163,11 @@ const WarnOnFailure<p_cuGraphDestroy> pw_cuGraphDestroy{"cuGraphDestroy"};
 const WarnOnFailure<p_cuGraphExecDestroy> pw_cuGraphExecDestroy{"cuGraphExecDestroy"};
 const WarnOnFailure<p_cuGraphicsUnregisterResource> pw_cuGraphicsUnregisterResource{"cuGraphicsUnregisterResource"};
 const WarnOnFailure<p_cuLinkDestroy> pw_cuLinkDestroy{"cuLinkDestroy"};
-const WarnOnFailure<p_cuUserObjectRelease> pw_cuUserObjectRelease{"cuUserObjectRelease"};
-const WarnOnFailure<p_cuGraphReleaseUserObject> pw_cuGraphReleaseUserObject{"cuGraphReleaseUserObject"};
 const WarnOnFailure<p_nvrtcDestroyProgram, FnTable::nvrtc> pw_nvrtcDestroyProgram{"nvrtcDestroyProgram"};
 const WarnOnFailure<p_nvvmDestroyProgram, FnTable::nvvm> pw_nvvmDestroyProgram{"nvvmDestroyProgram"};
 const WarnOnFailure<p_nvJitLinkDestroy, FnTable::nvjitlink> pw_nvJitLinkDestroy{"nvJitLinkDestroy"};
 
-// Intrusive base for payloads transferred out of CUDA's callback.
+// Intrusive base for payloads transferred out of a CUDA callback.
 struct DeferredCleanupItem {
     DeferredCleanupItem *next = nullptr;
     virtual ~DeferredCleanupItem() noexcept = default;
