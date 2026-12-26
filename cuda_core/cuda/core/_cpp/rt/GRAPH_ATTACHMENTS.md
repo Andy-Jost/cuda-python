@@ -136,7 +136,10 @@ manages the resources of an executable graph itself, in four steps.
    before it calls `cuGraphLaunch`, while the set is not empty. Only the most
    recent stream is kept: CUDA orders each launch of an executable graph behind
    its previous launches, so when that stream has passed a point, every launch
-   made before that point has finished.
+   made before that point has finished. The record and the launch share one
+   critical section, which keeps the record in CUDA's launch order when
+   several threads launch one graph. A launch that CUDA rejects restores the
+   previous record.
 4. **Retire.** When the executable graph is destroyed, or a whole-graph update
    replaces its owners, the old set must outlive the launches in flight.
    cuda.core asks the recorded stream:
@@ -146,9 +149,10 @@ manages the resources of an executable graph itself, in four steps.
      cleanup queue when the stream has passed that point. Destruction and
      update do not wait. If the stream takes no callback (under MPS, for
      example), cuda.core waits for the stream.
-   - The stream cannot be asked: it is capturing, or the query fails. The set
-     is leaked and a warning reports it. A query or a wait would invalidate
-     the capture, and a leak is preferred to a use-after-free.
+   - The stream cannot be asked: it is capturing, it is the per-thread
+     default stream of another thread, or the query fails. The set is leaked
+     and a warning reports it. A query or a wait would invalidate a capture,
+     and a leak is preferred to a use-after-free.
 
 The detach window is a mutation of the definition. Like every other mutation,
 it needs the caller's synchronization against other operations on that
