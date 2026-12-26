@@ -166,7 +166,9 @@ def test_closing_executable_while_its_launch_stream_captures(init_cuda):
             with pytest.warns(CUDAWarning, match="capturing"):
                 case.graph.close()
             launch(builder, LaunchConfig(grid=1, block=1), empty_kernel)
-            captured = builder.end_building().complete()
+            # Raises if the close above invalidated the capture.
+            builder.end_building()
+        captured = builder.complete()
         captured.launch(stream)
         stream.sync()
         captured.close()
