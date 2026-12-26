@@ -42,9 +42,14 @@ consumers have finished.
 To enforce this rule, cuda.core packages each version's resource owners in one
 `NodeAttachment`. Once published, its owner bundle is immutable. Replacing the
 complete bundle as a unit prevents torn ownership state. A graph-retained CUDA
-user object owns the attachment, allowing CUDA to preserve it across clones,
-executable graphs, and in-flight launches and release it after the last
-consumer finishes.
+user object owns the attachment, allowing CUDA to preserve it across clones
+and the executable graphs made from them through the driver API, and release
+it after the last consumer finishes.
+
+An executable graph made through cuda.core is the exception: it shares the
+resource owners of its definition directly and holds no user object. The
+reason and the mechanism are in
+[Executable graph attachments](#executable-graph-attachments).
 
 ## Ownership model
 
@@ -59,17 +64,20 @@ For each resource-bearing parameter version, cuda.core:
 CUDA copies graph-owned user-object references when it clones or instantiates a
 graph. It also keeps the references needed by in-flight launches. Replacing or
 deleting a source node therefore releases only the source graph's reference.
-Clones, executable graphs, and launches retain the old attachment for as long
-as they need it.
+Clones retain the old attachment for as long as they need it, and so does an
+executable graph that the caller instantiates through the driver API. An
+executable graph made through cuda.core shares the resources instead.
 
 ```mermaid
 flowchart LR
     Definition["CUgraph definition"] -->|retains| UserObject["CUuserObject"]
     Clone["CUgraph clone"] -->|retains| UserObject
-    Executable["CUgraphExec"] -->|retains| UserObject
-    Launch["in-flight launch"] -->|retains| UserObject
+    DriverExec["CUgraphExec made
+through the driver API"] -->|retains| UserObject
     UserObject -->|owns| Attachment["NodeAttachment"]
-    Attachment -->|owns| Resources["resources"]
+    Attachment -->|shares| Resources["resources"]
+    Executable["CUgraphExec made
+through cuda.core"] -->|shares| Resources
     Metadata["GraphAttachmentMap"] -. non-owning current lookup .-> Attachment
 ```
 
@@ -96,25 +104,55 @@ releases resources still referenced by an installed parameter version.
 
 ## Executable graph attachments
 
-Executable graphs can be modified after instantiation. Those updates may
-introduce new resources (events, memory, kernels, kernel parameters, and host
-callbacks) that must outlive in-flight launches. CUDA provides no way to attach
-user objects to an executable graph (`cuGraphRetainUserObject` accepts a
-`CUgraph` only), so cuda.core emulates that lifetime tracking.
+### Why an executable graph holds no user object
 
-Before instantiation or whole-graph update, cuda.core retains one
-`ExecAttachments` accumulator on the source graph as a CUDA user object.
-Instantiation or `cuGraphExecUpdate` propagates that reference into the
-executable; cuda.core then releases the source graph's temporary reference so
-the executable (and its in-flight launches) own the accumulator. Individual
-node updates append owners to that accumulator through the same prepare/commit
-transaction used for definition attachments.
+While an executable graph holds a user object, the driver adds a completion
+signal to every launch of that graph. It needs the signal to release the
+object after the last launch when the graph is destroyed or updated without a
+synchronization. Each launch then raises a device interrupt and wakes the
+driver's event thread. That costs 1 to 2 microseconds a launch on any
+processor, and many times more when the launching thread runs on the processor
+that serves the interrupt. The cost does not depend on the number of objects.
 
-Appended owners are never removed: each update can only grow the accumulator.
-A successful whole-graph update replaces the accumulator entirely, so the
-previous owners are dropped once their last launch finishes. Enable/disable
-attaches nothing. A child-graph update relies on CUDA cloning the replacement
-graph's user-object references, which carry the child definition's attachments.
+cuda.core therefore keeps the user objects on graph definitions only, and
+manages the resources of an executable graph itself, in four steps.
+
+1. **Detach.** Instantiation, a whole-graph update, and the update of an
+   executable child-graph node each copy a definition hierarchy into the
+   executable graph. CUDA copies the user-object references that the graphs of
+   the hierarchy hold at that moment. For the duration of that one CUDA call,
+   cuda.core takes the references of the hierarchy's attachments off its graphs
+   and holds them itself (`DetachedUserObjects`), then returns them. No
+   attachment is destroyed in between, and the definition protects the copies
+   made through the driver API as before.
+2. **Share.** The executable graph's handle takes one reference to each
+   resource owner of the hierarchy (`ExecOwners`). Individual node updates
+   append owners to that set through the same prepare/commit transaction used
+   for definition attachments. Appended owners are never removed: cuda.core
+   cannot map an executable node back to the owners it replaces. A successful
+   whole-graph update replaces the set; a rejected one adopts nothing.
+   Enable/disable attaches nothing.
+3. **Record.** A launch through cuda.core records its stream on the handle
+   before it calls `cuGraphLaunch`, while the set is not empty. Only the most
+   recent stream is kept: CUDA orders each launch of an executable graph behind
+   its previous launches, so when that stream has passed a point, every launch
+   made before that point has finished.
+4. **Retire.** When the executable graph is destroyed, or a whole-graph update
+   replaces its owners, the old set must outlive the launches in flight.
+   cuda.core asks the recorded stream:
+   - The stream is idle, or there was no launch: the owners are released at
+     once, on the calling thread.
+   - The stream is busy: a stream callback hands the set to the deferred
+     cleanup queue when the stream has passed that point. Destruction and
+     update do not wait. If the stream takes no callback (under MPS, for
+     example), cuda.core waits for the stream.
+   - The stream cannot be asked: it is capturing, or the query fails. The set
+     is leaked and a warning reports it. A query or a wait would invalidate
+     the capture, and a leak is preferred to a use-after-free.
+
+The detach window is a mutation of the definition. Like every other mutation,
+it needs the caller's synchronization against other operations on that
+definition, including copies of it made through the driver API.
 
 ## Deferred cleanup
 
@@ -122,14 +160,14 @@ CUDA invokes a user-object destructor on an internal thread where CUDA API
 calls are forbidden. Destroying an attachment there could release handles whose
 deleters call CUDA or run Python finalizers.
 
-`NodeAttachment` and `ExecAttachments` therefore inherit from
-`DeferredCleanupItem`. The CUDA
+`NodeAttachment` therefore inherits from `DeferredCleanupItem`. The CUDA
 destructor callback only adds the attachment to the process-lifetime
 `DeferredCleanupQueue` and requests a `Py_AddPendingCall`.
 
-The host launch record of `host_launch.cpp` is the one producer that is not a
-graph attachment;
-its trampoline enqueues the record after the user function returns.
+Two producers are not user objects. A retired `ExecOwners` set whose stream was
+busy is enqueued by its stream callback, which runs on a CUDA thread under the
+same restrictions. The trampoline of the host launch record of
+`host_launch.cpp` enqueues the record after the user function returns.
 
 One pending call drains all queued attachments from Python's main thread. The
 queue coalesces work because CPython's pending-call queue is bounded, and there
@@ -205,17 +243,29 @@ is retired.
    CUDA.
 5. Graph mutations and their metadata updates require the same external
    synchronization as the underlying CUDA graph.
+6. An executable graph made through cuda.core holds no user object of a
+   cuda.core attachment. It shares the owners, and releases a set only after
+   the stream of its most recent launch has passed the point where the set was
+   retired.
 
 ## Scope
 
 - Attachment metadata tracks graph mutations performed through cuda.core.
 - Raw driver clones receive the CUDA user-object references needed for safe
   execution, but cuda.core cannot reconstruct their node-to-attachment map.
-- Executable graphs keep one append-only accumulator instead of a
+- Executable graphs keep one append-only owner set instead of a
   `GraphAttachmentMap`. cuda.core cannot map an executable node back to its
   owners, so it can neither report nor release them individually.
 - Executable-node updates do not change definition attachment metadata, and
-  definition updates do not change an executable's accumulator.
+  definition updates do not change an executable's owner set.
+- Only launches through cuda.core are recorded. A launch of the raw
+  `CUgraphExec` handle through the driver API is not: the caller keeps the
+  executable graph alive until such a launch has finished.
+- A user object that cuda.core has no metadata for stays on the definition
+  during the copy, and the executable graph then holds it: an attachment
+  retained anonymously, an object the caller retained through the driver API,
+  and the objects of a child graph embedded through the driver API. Such an
+  executable graph is safe and pays the completion signal on every launch.
 - Stream capture explicitly retains host callbacks. Other captured operations
   keep their documented caller-owned lifetime contract.
 - CPython's cyclic garbage collector cannot follow the ownership path from a

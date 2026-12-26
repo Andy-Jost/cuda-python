@@ -183,6 +183,18 @@ Fixes and enhancements
   the process with an access violation inside the CUDA driver.
   (`#3888 <https://github.com/NVIDIA/cuda-python/issues/3888>`__)
 
+- A launch of a :class:`graph.Graph` no longer raises a device interrupt.
+  ``cuda.core`` retained CUDA user objects on every executable graph to keep
+  the resources of its nodes alive, and the CUDA driver signals the completion
+  of each launch of such a graph. That added 1 to 2 microseconds to every
+  launch, and many times more when the launching thread shared a processor
+  with the interrupt handler. An executable graph now shares those resources
+  directly and releases them when its last launch has finished. Graph
+  definitions keep their user objects, so graphs copied through the driver API
+  retain the resources as before. A launch of the raw ``CUgraphExec`` handle
+  through the driver API is not recorded: keep the :class:`graph.Graph` alive
+  until that launch has finished.
+
 Known issues
 ------------
 
