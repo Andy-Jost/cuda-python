@@ -10,6 +10,7 @@
 #include "internal.hpp"
 #include <atomic>
 #include <cstddef>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -120,6 +121,23 @@ report_stream_call(const char *call, CUstream stream, CUresult status, const cha
     report_cuda_error(operation, status, detail);
 }
 
+// Report a set of owners that is leaked because its stream cannot be asked.
+// The set is named, so that the warning registry does not collapse the
+// reports of different executable graphs.
+void
+report_unreleased_owners(const char *reason, const ExecOwners *retired) noexcept
+{
+    char message[kErrorMessageSize];
+    std::snprintf(
+        message,
+        sizeof(message),
+        "an executable graph was closed or updated %s; the resources it retained were not released (owner set %p)",
+        reason,
+        static_cast<const void *>(retired)
+    );
+    report_message(message);
+}
+
 // Find out whether the launches on a stream have finished, and otherwise
 // arrange for the stream to report when they have. Reports every failure. The
 // caller must have released the GIL.
@@ -128,7 +146,16 @@ settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
 {
     static const char *const kept = "failed; the resources retained by the executable graph were not released";
     CUstream stream = as_cu(ds.h_stream);
-    const bool other_thread = ds.ptds_tid != std::thread::id{} && ds.ptds_tid != std::this_thread::get_id();
+    if (ds.ptds_tid != std::thread::id{} && ds.ptds_tid != std::this_thread::get_id()) {
+        // The per-thread default stream of another thread has no name here,
+        // and a wait for its whole context would invalidate every capture in
+        // that context.
+        report_unreleased_owners(
+            "on a thread other than the one that launched it on the per-thread default stream",
+            retired
+        );
+        return StreamWork::Unknown;
+    }
 
     // A default-stream token resolves in the context recorded at the launch.
     ContextHandle h_context;
@@ -151,16 +178,7 @@ settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
     StreamWork work = StreamWork::Unknown;
     const char *call = "cuStreamQuery";
     bool capturing = false;
-    if (other_thread) {
-        // The per-thread default stream of another thread has no name here.
-        // Waiting for its context covers it.
-        call = "cuCtxSynchronize";
-        status = in_relaxed_capture_mode([]() noexcept { return DRIVER_FN(cuCtxSynchronize)(); });
-        if (status == CUDA_SUCCESS) {
-            work = StreamWork::Done;
-        }
-    }
-    else if (sync_would_disturb_capture(stream)) {
+    if (sync_would_disturb_capture(stream)) {
         // A query or a wait would invalidate the capture, and a stream
         // callback would become a node of the captured graph.
         capturing = true;
@@ -203,10 +221,10 @@ settle_launch_stream(const DeallocationStream &ds, ExecOwners *retired) noexcept
         report_stream_call(call, stream, restore, "failed while restoring the caller's context");
     }
     if (capturing) {
-        report_message(
-            "an executable graph was closed or updated while the stream of its last launch "
-            "is capturing, or is the legacy stream while another stream in its context is "
-            "capturing; the resources retained by the executable graph were not released"
+        report_unreleased_owners(
+            "while the stream of its last launch is capturing, or is the legacy stream while another stream in its "
+            "context is capturing",
+            retired
         );
     }
     return work;
@@ -404,13 +422,9 @@ graph_exec_update(const GraphExecHandle &h_exec, const GraphHandle &h_source, CU
     std::vector<GraphUserObjectRef> user_objects;
     graph_collect_attachments(h_source, user_objects, fresh->owners);
     DetachedUserObjects detached(std::move(user_objects));
-    DeallocationStream last_launch;
-    {
-        std::scoped_lock lock(box->launch_mutex);
-        last_launch = box->last_launch;
-    }
 
     CUresult status;
+    DeallocationStream last_launch;
     {
         GILReleaseGuard gil;
         status = detached.detach();
@@ -418,6 +432,10 @@ graph_exec_update(const GraphExecHandle &h_exec, const GraphHandle &h_source, CU
             status = DRIVER_CALL(cuGraphExecUpdate, box->resource, *h_source, result_info);
         }
         detached.reattach();
+        if (status == CUDA_SUCCESS) {
+            std::scoped_lock lock(box->launch_mutex);
+            last_launch = box->last_launch;
+        }
     }
     if (status != CUDA_SUCCESS) {
         // As with the CUDA user objects this replaces, a rejected update
@@ -476,7 +494,7 @@ graph_exec_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream)
         report_unavailable_fn(FnTable::driver, "cuGraphLaunch");
         return CUDA_ERROR_NOT_INITIALIZED;
     }
-    DeallocationStream replacement;    // built outside the lock, only when needed
+    DeallocationStream replacement;  // built outside the lock, only when needed
     bool have_replacement = false;
     DeallocationStream replaced;  // released after the lock
     for (;;) {
@@ -490,7 +508,13 @@ graph_exec_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream)
                 }
                 // The record precedes the launch, so that the owners outlive it
                 // and nothing can fail once it has started.
-                return p_cuGraphLaunch(box->resource, stream);  // raw: under launch_mutex
+                const CUresult status = p_cuGraphLaunch(box->resource, stream);  // raw: under launch_mutex
+                if (status != CUDA_SUCCESS && !recorded) {
+                    // No launch started on this stream. Restore the stream of
+                    // the launch that may still be in flight.
+                    std::swap(box->last_launch, replaced);
+                }
+                return status;
             }
         }
         if (!make_deallocation_stream(h_stream, replacement)) {

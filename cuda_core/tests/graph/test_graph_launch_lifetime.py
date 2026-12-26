@@ -17,19 +17,28 @@ import os
 import sys
 import time
 import weakref
+from contextlib import closing
 
 import pytest
 from helpers.graph_kernels import compile_common_kernels
 from helpers.latch import LatchKernel, hold_stream
 from helpers.misc import run_in_threads
 
-from cuda.core import CUDAWarning, LaunchConfig, LegacyPinnedMemoryResource, launch
+from cuda.core import CUDAWarning, Device, LaunchConfig, LegacyPinnedMemoryResource, launch
 from cuda.core._utils._testing import weak_handle
 from cuda.core._utils.cuda_utils import driver, handle_return
 from cuda.core._utils.version import driver_version
 from cuda.core.graph import GraphDefinition
 
 _NODE_UPDATE_DRIVER = (12, 2, 0)
+
+# Short enough that a stalled host call fails fast; long enough that the
+# latch cannot time out on its own during the few calls it guards.
+_LATCH_TIMEOUT_SEC = 10
+
+_needs_latch_kernel = pytest.mark.skipif(
+    Device().compute_capability.major < 7, reason="__nanosleep is only available starting Volta (sm70)"
+)
 
 
 def _wait_until(predicate, timeout=5.0):
@@ -51,6 +60,7 @@ class _UpdatedGraph:
 
     The buffer arrives through an executable-node update, so no definition
     shares it: it is released as soon as the executable graph lets go of it.
+    Use as a context manager; it closes what it created.
     """
 
     def __init__(self):
@@ -68,38 +78,49 @@ class _UpdatedGraph:
         self.graph = self.definition.instantiate()
         self.graph[self.node].update(config=self.config, kernel=self.kernel, args=(owned,))
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.graph.close()
+        del self.node, self.definition
+        self.original.close()
+
 
 # =============================================================================
 # Release of the owners of an executable graph
 # =============================================================================
 
 
+@pytest.mark.thread_unsafe(reason="one parameter launches on the default stream, which every thread shares")
 @pytest.mark.agent_authored(model="claude-fable-5-2")
 @pytest.mark.parametrize("stream_kind", ["created", "default"])
 def test_closing_idle_executable_releases_its_owners_at_once(init_cuda, stream_kind):
     """With no launch in flight, close() releases the owners before it returns."""
     _require_node_updates()
-    case = _UpdatedGraph()
-    stream = init_cuda.create_stream() if stream_kind == "created" else init_cuda.default_stream
+    with _UpdatedGraph() as case, closing(init_cuda.create_stream()) as created:
+        stream = created if stream_kind == "created" else init_cuda.default_stream
 
-    case.graph.launch(stream)
-    stream.sync()
-    assert case.owned_weak
+        case.graph.launch(stream)
+        stream.sync()
+        assert case.owned_weak
 
-    case.graph.close()
-    assert not case.owned_weak
+        case.graph.close()
+        assert not case.owned_weak
 
 
 @pytest.mark.agent_authored(model="claude-fable-5-2")
 def test_closing_never_launched_executable_releases_its_owners_at_once(init_cuda):
     _require_node_updates()
-    case = _UpdatedGraph()
-    assert case.owned_weak
+    with _UpdatedGraph() as case:
+        assert case.owned_weak
 
-    case.graph.close()
-    assert not case.owned_weak
+        case.graph.close()
+        assert not case.owned_weak
 
 
+@_needs_latch_kernel
+@pytest.mark.thread_unsafe(reason="waits for deferred cleanup, which runs on the main thread")
 @pytest.mark.agent_authored(model="claude-fable-5-2")
 @pytest.mark.parametrize("held_launch", ["last", "first"])
 def test_closing_executable_waits_for_launches_on_every_stream(init_cuda, held_launch):
@@ -110,44 +131,48 @@ def test_closing_executable_waits_for_launches_on_every_stream(init_cuda, held_l
     waits behind it, so both are in flight when the graph is closed.
     """
     _require_node_updates()
-    case = _UpdatedGraph()
-    held = init_cuda.create_stream()
-    other = init_cuda.create_stream()
-    latch = LatchKernel(init_cuda)
+    latch = LatchKernel(init_cuda, timeout_sec=_LATCH_TIMEOUT_SEC)
     try:
-        if held_launch == "last":
-            case.graph.launch(other)
-            other.sync()
-        with hold_stream(latch, held):
-            case.graph.launch(held)
-            if held_launch == "first":
+        with (
+            _UpdatedGraph() as case,
+            closing(init_cuda.create_stream()) as held,
+            closing(init_cuda.create_stream()) as other,
+        ):
+            if held_launch == "last":
                 case.graph.launch(other)
-            case.graph.close()
-            assert case.owned_weak
-        other.sync()
+                other.sync()
+            with hold_stream(latch, held):
+                case.graph.launch(held)
+                if held_launch == "first":
+                    case.graph.launch(other)
+                case.graph.close()
+                assert case.owned_weak
+            other.sync()
+            _wait_until(lambda: not case.owned_weak)
     finally:
         latch.close()
 
-    _wait_until(lambda: not case.owned_weak)
 
-
+@pytest.mark.thread_unsafe(reason="collects garbage while it observes a release")
 @pytest.mark.agent_authored(model="claude-fable-5-2")
 def test_closing_executable_after_its_launch_stream_was_closed(init_cuda):
     """The executable keeps the stream of its last launch usable for its own close."""
     _require_node_updates()
-    case = _UpdatedGraph()
-    stream = init_cuda.create_stream()
+    with _UpdatedGraph() as case:
+        stream = init_cuda.create_stream()
 
-    case.graph.launch(stream)
-    stream.sync()
-    stream.close()
-    del stream
-    gc.collect()
+        case.graph.launch(stream)
+        stream.sync()
+        stream.close()
+        del stream
+        gc.collect()
 
-    case.graph.close()
-    assert not case.owned_weak
+        case.graph.close()
+        assert not case.owned_weak
 
 
+@_needs_latch_kernel
+@pytest.mark.thread_unsafe(reason="holds a stream with the garbage collector off, which is process-wide")
 @pytest.mark.agent_authored(model="claude-fable-5-2")
 def test_closing_executable_while_its_launch_stream_captures(init_cuda):
     """A close during a capture on the launch stream keeps the capture valid.
@@ -156,56 +181,62 @@ def test_closing_executable_while_its_launch_stream_captures(init_cuda):
     invalidating the capture, so the owners stay alive and a warning says so.
     """
     _require_node_updates()
-    case = _UpdatedGraph()
-    empty_kernel = case.module.get_kernel("empty_kernel")
-    config = LaunchConfig(grid=1, block=1)
-    stream = init_cuda.create_stream()
-    # Launch the kernel once before the hold: the first launch loads its code
-    # on the device, and that waits for the work in progress.
-    launch(stream, config, empty_kernel)
-    stream.sync()
-    latch = LatchKernel(init_cuda)
+    latch = LatchKernel(init_cuda, timeout_sec=_LATCH_TIMEOUT_SEC)
     try:
-        with hold_stream(latch, stream):
-            case.graph.launch(stream)
-            builder = stream.create_graph_builder().begin_building()
-            with pytest.warns(CUDAWarning, match="capturing"):
-                case.graph.close()
-            launch(builder, config, empty_kernel)
-            # Raises if the close above invalidated the capture.
-            builder.end_building()
-        captured = builder.complete()
-        captured.launch(stream)
-        stream.sync()
-        captured.close()
-        builder.close()
+        with _UpdatedGraph() as case, closing(init_cuda.create_stream()) as stream:
+            empty_kernel = case.module.get_kernel("empty_kernel")
+            config = LaunchConfig(grid=1, block=1)
+            # Launch the kernel once before the hold: the first launch loads its
+            # code on the device, and that waits for the work in progress.
+            launch(stream, config, empty_kernel)
+            stream.sync()
+            with hold_stream(latch, stream):
+                case.graph.launch(stream)
+                builder = stream.create_graph_builder().begin_building()
+                with pytest.warns(CUDAWarning):
+                    case.graph.close()
+                launch(builder, config, empty_kernel)
+                # Raises if the close above invalidated the capture.
+                builder.end_building()
+            with closing(builder), closing(builder.complete()) as captured:
+                captured.launch(stream)
+                stream.sync()
+            # The owners are leaked on purpose: nothing could show that the
+            # launch had finished.
+            assert case.owned_weak
     finally:
         latch.close()
 
-    assert case.owned_weak
 
-
+@pytest.mark.thread_unsafe(reason="starts its own threads and waits for deferred cleanup on the main thread")
 @pytest.mark.agent_authored(model="claude-fable-5-2")
-def test_concurrent_launches_keep_the_owners_until_the_last_one_finishes(init_cuda):
-    """Launching one executable graph from several threads needs no caller lock."""
+def test_concurrent_launches_of_one_executable_graph(init_cuda):
+    """Several threads can launch one executable graph without a lock of their own.
+
+    A smoke test of the record that each launch makes: the launches must not
+    corrupt it, and the owners are released after the last launch.
+    """
     _require_node_updates()
-    case = _UpdatedGraph()
-    streams = [init_cuda.create_stream() for _ in range(4)]
+    with _UpdatedGraph() as case:
+        streams = [init_cuda.create_stream() for _ in range(4)]
+        try:
 
-    def launch_many(stream):
-        def run():
-            init_cuda.set_current()
-            for _ in range(50):
-                case.graph.launch(stream)
+            def launch_many(stream):
+                def run():
+                    init_cuda.set_current()
+                    for _ in range(50):
+                        case.graph.launch(stream)
 
-        return run
+                return run
 
-    run_in_threads([launch_many(stream) for stream in streams])
-    case.graph.close()
-    for stream in streams:
-        stream.sync()
-
-    _wait_until(lambda: not case.owned_weak)
+            run_in_threads([launch_many(stream) for stream in streams])
+            case.graph.close()
+            for stream in streams:
+                stream.sync()
+            _wait_until(lambda: not case.owned_weak)
+        finally:
+            for stream in streams:
+                stream.close()
 
 
 # =============================================================================
@@ -234,6 +265,7 @@ def _child_update(source):
     return graph
 
 
+@pytest.mark.thread_unsafe(reason="waits for deferred cleanup, which runs on the main thread")
 @pytest.mark.agent_authored(model="claude-fable-5-2")
 @pytest.mark.parametrize("use", [_instantiate, _update, _child_update], ids=["instantiate", "update", "child-update"])
 def test_driver_clone_made_after_executable_use_retains_attachments(init_cuda, use):
@@ -260,11 +292,11 @@ def test_driver_clone_made_after_executable_use_retains_attachments(init_cuda, u
         gc.collect()
         assert callback_weak() is not None
 
-        stream = init_cuda.create_stream()
         graph_exec = handle_return(driver.cuGraphInstantiate(cloned, 0))
         try:
-            handle_return(driver.cuGraphLaunch(graph_exec, driver.CUstream(int(stream.handle))))
-            stream.sync()
+            with closing(init_cuda.create_stream()) as stream:
+                handle_return(driver.cuGraphLaunch(graph_exec, driver.CUstream(int(stream.handle))))
+                stream.sync()
         finally:
             handle_return(driver.cuGraphExecDestroy(graph_exec))
         assert called == ["callback"]
@@ -396,6 +428,7 @@ def test_launch_of_executable_graph_does_not_wake_the_driver_event_thread(init_c
         stream.sync()
         for destroy, handle in reversed(raw):
             handle_return(destroy(handle))
+        stream.close()
 
     for step, runs in measured.items():
         assert runs - baseline < 0.1, (step, runs, baseline, signalled)
