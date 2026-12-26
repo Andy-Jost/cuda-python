@@ -469,7 +469,13 @@ graph_exec_launch(const GraphExecHandle &h_exec, const StreamHandle &h_stream)
         return !is_token || (as_cu(get_stream_context(last.h_stream)) == current && last.ptds_tid == tid);
     };
 
-    ensure_fn_table(FnTable::driver);  // the launch below runs under a lock
+    // Resolve the table before taking the lock: a fill acquires the GIL, and
+    // nothing under launch_mutex may acquire it. The raw p_ call below relies
+    // on this.
+    if (!ensure_fn_table(FnTable::driver)) {
+        report_unavailable_fn(FnTable::driver, "cuGraphLaunch");
+        return CUDA_ERROR_NOT_INITIALIZED;
+    }
     DeallocationStream replacement;    // built outside the lock, only when needed
     bool have_replacement = false;
     DeallocationStream replaced;  // released after the lock
